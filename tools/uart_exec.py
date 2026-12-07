@@ -4,16 +4,36 @@ import argparse
 import base64
 import re
 import shlex
+import struct
 import subprocess
 import sys
 import time
 import uuid
+import zlib
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PI = "uart-pi"
 LOG = "/tmp/uart.log"
 SERIAL_PROCS = ("picocom", "minicom", "screen", "cu", "tio")
 CHUNK_BYTES = 2048
+
+REMOTE_CHUNK_PASTER = (
+    "import subprocess, sys, time\n"
+    "data = sys.stdin.buffer.read()\n"
+    "t = sys.argv[1]\n"
+    "pos, n = 0, len(data)\n"
+    "while pos < n:\n"
+    f"    end = min(pos + {CHUNK_BYTES}, n)\n"
+    "    if end < n:\n"
+    "        nl = data.rfind(b'\\n', pos, end)\n"
+    "        if nl >= pos:\n"
+    "            end = nl + 1\n"
+    "    subprocess.run(['tmux', 'load-buffer', '-b', 'uart_exec', '-'], input=data[pos:end], check=True)\n"
+    "    subprocess.run(['tmux', 'paste-buffer', '-d', '-b', 'uart_exec', '-t', t], check=True)\n"
+    "    pos = end\n"
+    "    if pos < n:\n"
+    "        time.sleep(0.05)\n"
+)
 
 
 def ssh_run(remote_cmd: str) -> str:
@@ -51,24 +71,11 @@ def resolve_tmux_target() -> str:
 
 def send_bytes(data: bytes, tmux_target: str) -> None:
     q_target = shlex.quote(tmux_target)
-    remote = f"tmux load-buffer -b uart_exec - && tmux paste-buffer -d -b uart_exec -t {q_target}"
-
     if len(data) <= CHUNK_BYTES:
-        subprocess.run(["ssh", PI, remote], input=data, check=True)
-        return
-
-    pos = 0
-    total = len(data)
-    while pos < total:
-        end = min(pos + CHUNK_BYTES, total)
-        if end < total:
-            nl = data.rfind(b"\n", pos, end)
-            if nl != -1 and nl >= pos:
-                end = nl + 1
-        subprocess.run(["ssh", PI, remote], input=data[pos:end], check=True)
-        pos = end
-        if pos < total:
-            time.sleep(0.05)
+        remote = f"tmux load-buffer -b uart_exec - && tmux paste-buffer -d -b uart_exec -t {q_target}"
+    else:
+        remote = f"python3 -c {shlex.quote(REMOTE_CHUNK_PASTER)} {q_target}"
+    subprocess.run(["ssh", PI, remote], input=data, check=True)
 
 
 def main() -> int:
@@ -88,16 +95,23 @@ def main() -> int:
     if not sys.stdin.isatty():
         raw_in = sys.stdin.buffer.read()
         if raw_in:
-            stdin_payload = base64.encodebytes(raw_in) + b"EOF\n"
+            comp = zlib.compress(raw_in, level=9)
+            if len(comp) + 8 < len(raw_in):
+                framed = b"B64Z" + struct.pack(">I", len(raw_in)) + comp
+            else:
+                framed = raw_in
+            stdin_payload = base64.encodebytes(framed) + b"EOF\n"
 
     tmux_target = resolve_tmux_target()
 
     nonce = "D" + uuid.uuid4().hex[:10]
+    stripped = args.cmd.rstrip()
     if args.no_sentinel:
-        payload = b"\x15" + args.cmd.encode() + b"\r"
+        payload = b"\x15" + stripped.encode() + b"\r"
         marker = None
     else:
-        payload = b"\x15" + args.cmd.encode() + f"; echo {nonce}\r".encode()
+        sep = " " if stripped.endswith(("&", ";")) else "; "
+        payload = b"\x15" + stripped.encode() + f"{sep}echo {nonce}\r".encode()
         marker = nonce
 
     marker_re = re.compile(rf"{marker}[^\n]*\n([\s\S]*?){marker}\n") if marker else None

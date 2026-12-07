@@ -15,12 +15,12 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PI = "uart-pi"
 LOG = "/tmp/uart.log"
 SERIAL_PROCS = ("picocom", "minicom", "screen", "cu", "tio")
-CHUNK_BYTES = 2048
+CHUNK_BYTES = 4096
 
 REMOTE_CHUNK_PASTER = (
     "import subprocess, sys, time\n"
     "data = sys.stdin.buffer.read()\n"
-    "t = sys.argv[1]\n"
+    "t, b = sys.argv[1], sys.argv[2]\n"
     "pos, n = 0, len(data)\n"
     "while pos < n:\n"
     f"    end = min(pos + {CHUNK_BYTES}, n)\n"
@@ -28,11 +28,12 @@ REMOTE_CHUNK_PASTER = (
     "        nl = data.rfind(b'\\n', pos, end)\n"
     "        if nl >= pos:\n"
     "            end = nl + 1\n"
-    "    subprocess.run(['tmux', 'load-buffer', '-b', 'uart_exec', '-'], input=data[pos:end], check=True)\n"
-    "    subprocess.run(['tmux', 'paste-buffer', '-d', '-b', 'uart_exec', '-t', t], check=True)\n"
+    "    chunk = data[pos:end]\n"
+    "    subprocess.run(['tmux', 'load-buffer', '-b', b, '-'], input=chunk, check=True)\n"
+    "    subprocess.run(['tmux', 'paste-buffer', '-d', '-b', b, '-t', t], check=True)\n"
     "    pos = end\n"
     "    if pos < n:\n"
-    "        time.sleep(0.05)\n"
+    "        time.sleep(len(chunk) / 11520.0 + 0.015)\n"
 )
 
 
@@ -69,12 +70,13 @@ def resolve_tmux_target() -> str:
     return panes[0][0]
 
 
-def send_bytes(data: bytes, tmux_target: str) -> None:
+def send_bytes(data: bytes, tmux_target: str, buf_name: str) -> None:
     q_target = shlex.quote(tmux_target)
+    q_buf = shlex.quote(buf_name)
     if len(data) <= CHUNK_BYTES:
-        remote = f"tmux load-buffer -b uart_exec - && tmux paste-buffer -d -b uart_exec -t {q_target}"
+        remote = f"tmux load-buffer -b {q_buf} - && tmux paste-buffer -d -b {q_buf} -t {q_target}"
     else:
-        remote = f"python3 -c {shlex.quote(REMOTE_CHUNK_PASTER)} {q_target}"
+        remote = f"python3 -c {shlex.quote(REMOTE_CHUNK_PASTER)} {q_target} {q_buf}"
     subprocess.run(["ssh", PI, remote], input=data, check=True)
 
 
@@ -105,6 +107,7 @@ def main() -> int:
     tmux_target = resolve_tmux_target()
 
     nonce = "D" + uuid.uuid4().hex[:10]
+    buf_name = f"uart_exec_{nonce}"
     stripped = args.cmd.rstrip()
     if args.no_sentinel:
         payload = b"\x15" + stripped.encode() + b"\r"
@@ -117,7 +120,7 @@ def main() -> int:
     marker_re = re.compile(rf"{marker}[^\n]*\n([\s\S]*?){marker}\n") if marker else None
 
     start = log_size()
-    send_bytes(payload, tmux_target)
+    send_bytes(payload, tmux_target, buf_name)
 
     deadline = time.monotonic() + args.timeout
     captured = ""
@@ -127,7 +130,7 @@ def main() -> int:
             time.sleep(0.15)
             captured = clean_output(ssh_run(f"tail -c +{start + 1} {LOG}"))
             if "READY:" in captured:
-                send_bytes(stdin_payload, tmux_target)
+                send_bytes(stdin_payload, tmux_target, buf_name)
                 break
             if marker_re and marker_re.search(captured):
                 break

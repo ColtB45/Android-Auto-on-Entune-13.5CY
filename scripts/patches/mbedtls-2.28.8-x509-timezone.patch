@@ -1,0 +1,86 @@
+--- a/library/x509.c
++++ b/library/x509.c
+@@ -575,6 +575,51 @@
+     return 0;
+ }
+ 
++static int x509_days_in_month(int year, int mon)
++{
++    static const int mdays[12] = { 31, 28, 31, 30, 31, 30,
++                                   31, 31, 30, 31, 30, 31 };
++
++    if (mon == 2) {
++        if ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) {
++            return 29;
++        }
++        return 28;
++    }
++
++    return mdays[mon - 1];
++}
++
++static void x509_time_shift_minutes(mbedtls_x509_time *tm, int delta)
++{
++    int total = tm->hour * 60 + tm->min + delta;
++
++    while (total < 0) {
++        total += 24 * 60;
++        if (--tm->day < 1) {
++            if (--tm->mon < 1) {
++                tm->mon = 12;
++                tm->year--;
++            }
++            tm->day = x509_days_in_month(tm->year, tm->mon);
++        }
++    }
++
++    while (total >= 24 * 60) {
++        total -= 24 * 60;
++        if (++tm->day > x509_days_in_month(tm->year, tm->mon)) {
++            tm->day = 1;
++            if (++tm->mon > 12) {
++                tm->mon = 1;
++                tm->year++;
++            }
++        }
++    }
++
++    tm->hour = total / 60;
++    tm->min = total % 60;
++}
++
+ /*
+  * Parse an ASN1_UTC_TIME (yearlen=2) or ASN1_GENERALIZED_TIME (yearlen=4)
+  * field.
+@@ -628,6 +673,31 @@
+     }
+ 
+     /*
++     * Parse a trailing numeric timezone offset ("+hhmm" / "-hhmm").
++     *
++     * RFC 5280 requires the offset to be absent or 'Z', but real-world
++     * certificates (notably the Android Auto head unit certificates issued
++     * by Google) carry an explicit offset such as "-0700".  Accept it and
++     * normalise the parsed time to UTC.
++     */
++    if (5 == len && ('+' == **p || '-' == **p)) {
++        int sign = ('-' == **p) ? -1 : 1;
++        int off_hour = 0;
++        int off_min = 0;
++
++        (*p)++;
++        CHECK(x509_parse_int(p, 2, &off_hour));
++        CHECK(x509_parse_int(p, 2, &off_min));
++
++        if (off_hour > 23 || off_min > 59) {
++            return MBEDTLS_ERR_X509_INVALID_DATE;
++        }
++
++        x509_time_shift_minutes(tm, -sign * (off_hour * 60 + off_min));
++        len = 0;
++    }
++
++    /*
+      * We should have parsed all characters at this point
+      */
+     if (0 != len) {

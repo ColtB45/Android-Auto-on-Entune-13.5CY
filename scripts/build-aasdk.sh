@@ -10,6 +10,9 @@
 #   $AA_PREFIX              sysroot with protobuf + mbedtls
 #   $AA_ROOT/build/protobuf-host/protoc   host protoc 3.19.6
 #
+# mbedtls must carry scripts/patches/mbedtls-2.28.8-x509-timezone.patch;
+# without it the AA head-unit certificate fails to parse at runtime.
+#
 # Output:
 #   $AA_ROOT/build/aasdk-arm/libaasdk.a
 set -e
@@ -31,6 +34,9 @@ AR=${AR:-ntoarmv7-ar}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 
 CXXFLAGS="-std=c++17 -O2 -fPIC -include stddef.h -DSA_RESTART=0 -Wno-narrowing"
+# src/aasdk-port/include must precede the SDP so that <openssl/ssl.h>
+# resolves to the mbedTLS-backed compatibility header, not OpenSSL 0.9.8m.
+CXXFLAGS="$CXXFLAGS -I$REPO/src/aasdk-port/include"
 CXXFLAGS="$CXXFLAGS -I$AASDK_SRC/include -I$OUT/gen -I$AA_PREFIX/include -I$AA_TP"
 # aasdk includes <libusb.h>; resolve it to the QNX USB DDK shim.
 CXXFLAGS="$CXXFLAGS -I$REPO/src/libusb-shim/include"
@@ -68,6 +74,15 @@ for f in $(find "$AASDK_SRC/src" -name '*.cpp' ! -name '*.ut.cpp' \
 		! -path '*/Transport/SSLWrapper.cpp' | sort); do
 	rel=${f#$AASDK_SRC/src/}
 	obj="$OUT/obj/aasdk/$(echo "$rel" | tr '/' '_' | sed 's/\.cpp$/.o/')"
+	echo "OBJS += $obj" >> "$OBJS_FILE"
+	printf '%s: %s\n\t@mkdir -p $(dir $@)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<\n\n' \
+		"$obj" "$f" >> "$RULES_FILE"
+done
+
+# Local port sources: the mbedTLS-backed SSLWrapper and friends.
+for f in $(find "$REPO/src/aasdk-port/src" -name '*.cpp' | sort); do
+	rel=${f#$REPO/src/aasdk-port/src/}
+	obj="$OUT/obj/port/$(echo "$rel" | tr '/' '_' | sed 's/\.cpp$/.o/')"
 	echo "OBJS += $obj" >> "$OBJS_FILE"
 	printf '%s: %s\n\t@mkdir -p $(dir $@)\n\t$(CXX) $(CXXFLAGS) -c -o $@ $<\n\n' \
 		"$obj" "$f" >> "$RULES_FILE"

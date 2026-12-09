@@ -1,0 +1,25 @@
+--- etc/usblauncher.lua	2017-10-25 13:38:05.000000000 -0500
++++ etc/usblauncher.lua	2026-12-08 21:30:21.430323003 -0600
+@@ -121,6 +121,22 @@
+ -- 	};
+ -- };
+ 
++-- Android Auto / AOAP phones
++--
++-- The phone first enumerates as 18d1:4ee1 (MTP + ADB).  After the head
++-- unit sends ACC_REQ_START it re-enumerates as 18d1:2d00/2d01 in
++-- accessory mode.  usblauncher must not claim either instance: starting
++-- a driver for it resets the port and makes the phone bounce between the
++-- two modes.  The Android Auto app owns the device through io-usb.
++
++device(0x18d1, 0x4ee1) { -- Pixel / Nexus, MTP + ADB
++	Ignore;
++};
++
++product(0x18d1, 0x2d00, 0x2d01) { -- AOAP accessory mode
++	Ignore;
++};
++
+ -- generic mass storage rule
+ 
+ -- basic options for devb-umass

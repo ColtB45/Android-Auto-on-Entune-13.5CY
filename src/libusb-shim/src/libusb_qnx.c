@@ -14,9 +14,26 @@
  *    libusb_get_device_descriptor() *before* libusb_open().
  *  - Raw configuration descriptor bytes are fetched with usbd_descriptor()
  *    and parsed into real libusb structures in one heap block.
- *  - Transfers use asynchronous usbd_io() with a completion callback so bulk
- *    IN and OUT can be in flight at the same time.  Completions are queued
- *    and dispatched from libusb_handle_events().
+ *  - io-usb DMAs straight into the buffer given to usbd_setup_*(), which
+ *    must be physically contiguous.  Every transfer is bounced through a
+ *    usbd_alloc() buffer and copied in/out around the URB.
+ *  - This io-usb build only completes a URB through one specific form of
+ *    usbd_io() depending on the transfer type:
+ *      control           -> blocking form (NULL callback)
+ *      bulk / interrupt  -> completion callback
+ *    Using the other form leaves the URB stuck (control) or returns
+ *    immediately with USBD_STATUS_INPROG (bulk).  The shim therefore uses
+ *    the blocking form for control transfers (on a worker thread for the
+ *    async API) and the callback form for bulk/interrupt transfers.
+ *  - usbd_open_pipe() succeeds even on an unconfigured device, but
+ *    usbd_io() on that pipe then fails, so libusb_open() selects
+ *    configuration 1 explicitly.
+ *  - io-usb reuses devno and generation when a device re-enumerates at the
+ *    same address (an AOAP phone going 18d1:4ee1 -> 18d1:2d00 does this),
+ *    so the ident is part of the device match and removals retire the
+ *    entry instead of leaving a stale handle behind.
+ *  - Async completions are queued and dispatched from
+ *    libusb_handle_events().
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,12 +64,23 @@ struct shim_xfer {
 	int               urb_len;
 	int               submitted;
 	int               cancelled;
+	/*
+	 * io-usb DMAs straight into the buffer handed to usbd_setup_*(),
+	 * which must therefore be physically contiguous.  Callers of the
+	 * libusb API pass ordinary malloc/stack buffers, so every transfer
+	 * goes through a usbd_alloc() bounce buffer and is copied in/out.
+	 */
+	void             *dma;
+	int               dma_len;
+	int               dma_in;
+	int               dma_owned;
 	struct shim_xfer *next;      /* completion queue link */
 };
 
 struct libusb_device {
 	int                        refcount;
 	int                        in_use;
+	int                        removed;   /* unplugged; never match again */
 	usbd_device_instance_t     inst;
 	struct usbd_device        *udev;      /* non-NULL once attached */
 	struct libusb_device_descriptor desc;
@@ -87,6 +115,23 @@ struct libusb_context {
 static struct libusb_context g_ctx;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_cond = PTHREAD_COND_INITIALIZER;
+
+/*
+ * libusbdi runs usbd_connect hotplug callbacks and URB completion
+ * callbacks on one client-side event thread.  Remember it so sync
+ * transfers issued from a hotplug callback fail fast instead of
+ * deadlocking on a completion that thread can never deliver.
+ */
+static pthread_t g_event_thread;
+static int       g_event_thread_set;
+
+static void note_event_thread(void)
+{
+	if (!g_event_thread_set) {
+		g_event_thread = pthread_self();
+		g_event_thread_set = 1;
+	}
+}
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                            */
@@ -128,11 +173,20 @@ static struct shim_xfer *completion_pop(struct libusb_context *ctx)
 	return x;
 }
 
+/*
+ * io-usb reuses the same devno and generation when a device re-enumerates
+ * at the same address (an AOAP phone switching from 18d1:4ee1 to
+ * 18d1:2d00 does exactly this), so the ident has to be part of the match
+ * or the new device would inherit the old descriptor.
+ */
 static int instance_matches(const usbd_device_instance_t *a,
                             const usbd_device_instance_t *b)
 {
 	return a->path == b->path && a->devno == b->devno &&
-	       a->generation == b->generation;
+	       a->generation == b->generation &&
+	       a->ident.vendor == b->ident.vendor &&
+	       a->ident.device == b->ident.device &&
+	       a->ident.dclass == b->ident.dclass;
 }
 
 static struct libusb_device *device_find(struct libusb_context *ctx,
@@ -140,7 +194,23 @@ static struct libusb_device *device_find(struct libusb_context *ctx,
 {
 	int i;
 	for (i = 0; i < ctx->ndevices; i++)
-		if (instance_matches(&ctx->devices[i]->inst, inst))
+		if (!ctx->devices[i]->removed &&
+		    instance_matches(&ctx->devices[i]->inst, inst))
+			return ctx->devices[i];
+	return NULL;
+}
+
+/* io-usb replays insertion events to a new client, but only after a short
+ * delay.  Match on path+devno only so a replay and a topology scan do not
+ * create two entries for the same device. */
+static struct libusb_device *device_find_devno(struct libusb_context *ctx,
+                                                int devno)
+{
+	int i;
+	for (i = 0; i < ctx->ndevices; i++)
+		if (!ctx->devices[i]->removed &&
+		    ctx->devices[i]->inst.path == 0 &&
+		    ctx->devices[i]->inst.devno == (uint8_t)devno)
 			return ctx->devices[i];
 	return NULL;
 }
@@ -159,9 +229,21 @@ static void shim_insertion(struct usbd_connection *c,
 
 	(void)c;
 
+	note_event_thread();
+
+	if (getenv("SHIM_DEBUG") != NULL)
+		fprintf(stderr, "  [shim] insert path=%d devno=%d gen=%d "
+		        "vid=%04x pid=%04x\n", inst->path, inst->devno,
+		        inst->generation, inst->ident.vendor,
+		        inst->ident.device);
+
 	pthread_mutex_lock(&g_lock);
 
 	dev = device_find(ctx, inst);
+	if (dev != NULL && getenv("SHIM_DEBUG") != NULL)
+		fprintf(stderr, "  [shim] insert matched existing dev "
+		        "vid=%04x pid=%04x\n", dev->inst.ident.vendor,
+		        dev->inst.ident.device);
 	if (dev == NULL && ctx->ndevices < SHIM_MAX_DEVICES) {
 		dev = (struct libusb_device *)calloc(1, sizeof(*dev));
 		if (dev != NULL) {
@@ -212,9 +294,24 @@ static void shim_removal(struct usbd_connection *c,
 
 	(void)c;
 
+	note_event_thread();
+
 	pthread_mutex_lock(&g_lock);
 	dev = device_find(ctx, inst);
 	if (dev != NULL) {
+		/*
+		 * Retire the entry so a later insertion at the same
+		 * address (an AOAP phone re-enumerating) gets a fresh
+		 * device instead of this stale one.
+		 *
+		 * Do NOT usbd_detach() here: this callback runs on the
+		 * io-usb event thread, and detaching from that thread
+		 * self-deadlocks io-usb (the watchdog then hard-resets
+		 * the head unit).  libusb_close()/libusb_exit() own the
+		 * detach, and they run on the caller's thread.
+		 */
+		dev->removed = 1;
+		dev->have_desc = 0;
 		for (i = 0; i < ctx->nhotplug; i++) {
 			struct shim_hotplug *h = &ctx->hotplug[i];
 			if (!h->in_use)
@@ -281,12 +378,99 @@ static int shim_connect(struct libusb_context *ctx)
 }
 
 /* ------------------------------------------------------------------ */
+/* bus scan                                                           */
+/* ------------------------------------------------------------------ */
+
+/* Attach a device we have not seen an insertion event for, read its device
+ * descriptor, and detach again.  generation 0 wildcards the generation. */
+static int shim_probe_instance(struct libusb_context *ctx, int devno,
+                               usbd_device_instance_t *inst)
+{
+	usbd_device_ident_t wild;
+	struct usbd_device *udev = NULL;
+	unsigned char buf[18];
+	int r;
+
+	memset(&wild, 0xff, sizeof(wild));
+	memset(inst, 0, sizeof(*inst));
+	inst->path = 0;
+	inst->devno = (uint8_t)devno;
+	inst->generation = 0;
+	inst->ident = wild;
+
+	r = usbd_attach(ctx->conn, inst, 0, &udev);
+	if (r != 0 || udev == NULL)
+		return -1;
+
+	memset(buf, 0, sizeof(buf));
+	r = usbd_descriptor(udev, 0, USB_DESC_DEVICE, 0, 0, 0, buf, sizeof(buf));
+	usbd_detach(udev);
+	if (r < 0)
+		return -1;
+
+	inst->ident.vendor   = (uint16_t)(buf[8] | (buf[9] << 8));
+	inst->ident.device   = (uint16_t)(buf[10] | (buf[11] << 8));
+	inst->ident.dclass   = buf[4];
+	inst->ident.subclass = buf[5];
+	inst->ident.protocol = buf[6];
+	return 0;
+}
+
+/* Enumerate devices that were already on the bus when we connected.  Called
+ * without g_lock held: usbd_attach() can block, and the io-usb event thread
+ * must stay free to take g_lock. */
+static void shim_scan_bus(struct libusb_context *ctx)
+{
+	usbd_bus_topology_t tp;
+	int d;
+
+	if (!ctx->connected)
+		return;
+
+	memset(&tp, 0, sizeof(tp));
+	if (usbd_topology(ctx->conn, &tp) != 0)
+		return;
+
+	for (d = 1; d < 64; d++) {
+		usbd_port_attachment_t *p = &tp.ports[d];
+		usbd_device_instance_t inst;
+		struct libusb_device *dev;
+
+		/* unused slots are filled with 0xff by io-usb */
+		if (p->upstream_devno == 0xff && p->upstream_port == 0xff)
+			continue;
+
+		pthread_mutex_lock(&g_lock);
+		dev = device_find_devno(ctx, d);
+		pthread_mutex_unlock(&g_lock);
+		if (dev != NULL)
+			continue;
+
+		if (shim_probe_instance(ctx, d, &inst) != 0)
+			continue;
+
+		pthread_mutex_lock(&g_lock);
+		if (device_find_devno(ctx, d) == NULL &&
+		    ctx->ndevices < SHIM_MAX_DEVICES) {
+			dev = (struct libusb_device *)calloc(1, sizeof(*dev));
+			if (dev != NULL) {
+				dev->refcount = 1;
+				dev->inst = inst;
+				ctx->devices[ctx->ndevices++] = dev;
+			}
+		}
+		pthread_mutex_unlock(&g_lock);
+	}
+}
+
+/* ------------------------------------------------------------------ */
 /* core                                                               */
 /* ------------------------------------------------------------------ */
 
 int libusb_init(libusb_context **ctx)
 {
 	struct libusb_context *c = ctx_of(ctx != NULL ? *ctx : NULL);
+	int scan = 0;
 
 	if (c->inited)
 		return 0;
@@ -299,8 +483,12 @@ int libusb_init(libusb_context **ctx)
 			return LIBUSB_ERROR_OTHER;
 		}
 		c->inited = 1;
+		scan = 1;
 	}
 	pthread_mutex_unlock(&g_lock);
+
+	if (scan)
+		shim_scan_bus(c);
 
 	if (ctx != NULL)
 		*ctx = c;
@@ -310,25 +498,39 @@ int libusb_init(libusb_context **ctx)
 void libusb_exit(libusb_context *ctx)
 {
 	struct libusb_context *c = ctx_of(ctx);
-	int i;
+	struct usbd_connection *conn = NULL;
+	struct usbd_device *udevs[SHIM_MAX_DEVICES];
+	struct libusb_device *devs[SHIM_MAX_DEVICES];
+	int i, n = 0, nd = 0;
 
 	pthread_mutex_lock(&g_lock);
 	if (c->connected) {
-		usbd_disconnect(c->conn);
+		conn = c->conn;
 		c->conn = NULL;
 		c->connected = 0;
 	}
 	for (i = 0; i < c->ndevices; i++) {
 		struct libusb_device *d = c->devices[i];
 		if (d->udev != NULL) {
-			usbd_detach(d->udev);
+			udevs[n++] = d->udev;
 			d->udev = NULL;
 		}
-		free(d);
+		devs[nd++] = d;
 	}
 	c->ndevices = 0;
 	c->inited = 0;
 	pthread_mutex_unlock(&g_lock);
+
+	/*
+	 * usbd_disconnect()/usbd_detach() can block, so they must run
+	 * without g_lock held: the io-usb event thread takes g_lock.
+	 */
+	if (conn != NULL)
+		usbd_disconnect(conn);
+	for (i = 0; i < n; i++)
+		usbd_detach(udevs[i]);
+	for (i = 0; i < nd; i++)
+		free(devs[i]);
 }
 
 void libusb_set_debug(libusb_context *ctx, int level)
@@ -655,15 +857,18 @@ ssize_t libusb_get_device_list(libusb_context *ctx, libusb_device ***list)
 		return LIBUSB_ERROR_INVALID_PARAM;
 
 	pthread_mutex_lock(&g_lock);
-	n = c->ndevices;
-	arr = (libusb_device **)calloc((size_t)n + 1, sizeof(*arr));
+	arr = (libusb_device **)calloc((size_t)c->ndevices + 1, sizeof(*arr));
 	if (arr == NULL) {
 		pthread_mutex_unlock(&g_lock);
 		return LIBUSB_ERROR_NO_MEM;
 	}
-	for (i = 0; i < n; i++) {
-		arr[i] = c->devices[i];
-		arr[i]->refcount++;
+	n = 0;
+	for (i = 0; i < c->ndevices; i++) {
+		if (c->devices[i]->removed)
+			continue;
+		arr[n] = c->devices[i];
+		arr[n]->refcount++;
+		n++;
 	}
 	pthread_mutex_unlock(&g_lock);
 
@@ -771,6 +976,10 @@ int libusb_open(libusb_device *dev, libusb_device_handle **handle)
 	*handle = NULL;
 
 	pthread_mutex_lock(&g_lock);
+	if (dev->removed) {
+		pthread_mutex_unlock(&g_lock);
+		return LIBUSB_ERROR_NO_DEVICE;
+	}
 	udev = dev->udev;
 	pthread_mutex_unlock(&g_lock);
 
@@ -791,6 +1000,16 @@ int libusb_open(libusb_device *dev, libusb_device_handle **handle)
 			udev = dev->udev;
 		}
 		pthread_mutex_unlock(&g_lock);
+
+		/*
+		 * usbd_open_pipe() succeeds even when the device has not been
+		 * configured, but usbd_io() on that pipe then fails.  Select
+		 * configuration 1 explicitly, as a normal host would.
+		 */
+		r = usbd_select_config(udev, 1);
+		if (getenv("SHIM_DEBUG") != NULL)
+			fprintf(stderr, "  [shim] select_config r=%d errno=%d\n",
+			        r, errno);
 	}
 
 	h = (struct libusb_device_handle *)calloc(1, sizeof(*h));
@@ -814,6 +1033,7 @@ int libusb_open(libusb_device *dev, libusb_device_handle **handle)
 
 void libusb_close(libusb_device_handle *h)
 {
+	struct usbd_device *udev = NULL;
 	int i;
 
 	if (h == NULL)
@@ -835,11 +1055,18 @@ void libusb_close(libusb_device_handle *h)
 		if (h->dev->open_count > 0)
 			h->dev->open_count--;
 		if (h->dev->open_count == 0 && h->dev->udev != NULL) {
-			usbd_detach(h->dev->udev);
+			udev = h->dev->udev;
 			h->dev->udev = NULL;
 		}
 	}
 	pthread_mutex_unlock(&g_lock);
+
+	/*
+	 * usbd_detach() can block waiting on the io-usb event thread, which
+	 * takes g_lock, so it must never run with g_lock held.
+	 */
+	if (udev != NULL)
+		usbd_detach(udev);
 
 	free(h);
 }
@@ -1062,6 +1289,12 @@ static struct usbd_pipe *get_pipe(struct libusb_device_handle *h,
 /* URB completion                                                     */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Completion callback used for bulk and interrupt URBs.  On this target
+ * io-usb only ever completes *bulk* URBs through the callback form; the
+ * blocking form returns immediately with USBD_STATUS_INPROG for them.
+ * Control URBs are the opposite (see sync_urb/xfer_worker).
+ */
 static void shim_urb_cb(struct usbd_urb *urb, struct usbd_pipe *pipe,
                         void *handle)
 {
@@ -1070,7 +1303,13 @@ static void shim_urb_cb(struct usbd_urb *urb, struct usbd_pipe *pipe,
 
 	(void)pipe;
 
+	note_event_thread();
+
 	usbd_urb_status(urb, &status, &len);
+	if (getenv("SHIM_DEBUG") != NULL)
+		fprintf(stderr, "  [shim] urb_cb ep=%02x st=%x len=%u\n",
+		        x->t != NULL ? x->t->endpoint : 0,
+		        (unsigned)status, (unsigned)len);
 	x->urb_status = (int)status;
 	x->urb_len = (int)len;
 
@@ -1080,6 +1319,45 @@ static void shim_urb_cb(struct usbd_urb *urb, struct usbd_pipe *pipe,
 		completion_push(&g_ctx, x);
 	pthread_cond_broadcast(&g_cond);
 	pthread_mutex_unlock(&g_lock);
+}
+
+/*
+ * Control transfers run on their own worker thread using the blocking form
+ * of usbd_io(), which is the only form that completes control URBs here.
+ * One thread per in-flight transfer keeps the async API asynchronous.
+ */
+static void *xfer_worker(void *arg)
+{
+	struct shim_xfer *x = (struct shim_xfer *)arg;
+	_Uint32t st = 0, l = 0;
+	int r;
+
+	r = usbd_io(x->urb, x->pipe, NULL, NULL, (_Uint32t)x->t->timeout);
+	if (r < 0) {
+		usbd_urb_status(x->urb, &st, &l);
+		fprintf(stderr, "  [shim] async io failed r=%d errno=%d st=%x len=%u "
+		        "ep=%02x len=%d\n", r, errno, (unsigned)st, (unsigned)l,
+		        x->t->endpoint, x->t->length);
+		x->urb_status = (int)st;
+		x->urb_len = (int)l;
+	} else {
+		usbd_urb_status(x->urb, &st, &l);
+		if (getenv("SHIM_DEBUG") != NULL)
+			fprintf(stderr, "  [shim] async done ep=%02x st=%x len=%u\n",
+			        x->t->endpoint, (unsigned)st, (unsigned)l);
+		x->urb_status = (int)st;
+		x->urb_len = (int)l;
+	}
+
+	usbd_free_urb(x->urb);
+	x->urb = NULL;
+
+	pthread_mutex_lock(&g_lock);
+	x->done = 1;
+	completion_push(&g_ctx, x);
+	pthread_cond_broadcast(&g_cond);
+	pthread_mutex_unlock(&g_lock);
+	return NULL;
 }
 
 static libusb_transfer_status map_status(int st, int cancelled)
@@ -1205,6 +1483,49 @@ void libusb_fill_interrupt_transfer(struct libusb_transfer *t,
 	t->status = LIBUSB_TRANSFER_COMPLETED;
 }
 
+/*
+ * io-usb DMAs directly into the buffer given to usbd_setup_*(), so that
+ * buffer has to be physically contiguous -- i.e. from usbd_alloc().  The
+ * libusb API hands us ordinary malloc/stack buffers, so every transfer is
+ * bounced through one of these and copied in/out around the URB.
+ */
+static int dma_prepare(struct shim_xfer *x, const void *src, int len, int in)
+{
+	x->dma = NULL;
+	x->dma_len = 0;
+	x->dma_in = in;
+	x->dma_owned = 0;
+	if (len <= 0)
+		return 0;
+	x->dma = usbd_alloc((size_t)len);
+	if (x->dma == NULL)
+		return -1;
+	x->dma_owned = 1;
+	x->dma_len = len;
+	if (!in && src != NULL)
+		memcpy(x->dma, src, (size_t)len);
+	return 0;
+}
+
+static void dma_release(struct shim_xfer *x, void *dst, int dst_off)
+{
+	if (x->dma == NULL)
+		return;
+	if (!x->dma_owned) {
+		x->dma = NULL;
+		return;
+	}
+	if (x->dma_in && x->urb_len > 0 && dst != NULL) {
+		int n = x->urb_len;
+
+		if (n > x->dma_len)
+			n = x->dma_len;
+		memcpy((char *)dst + dst_off, x->dma, (size_t)n);
+	}
+	usbd_free(x->dma);
+	x->dma = NULL;
+}
+
 int libusb_submit_transfer(struct libusb_transfer *t)
 {
 	struct libusb_device_handle *h;
@@ -1251,23 +1572,41 @@ int libusb_submit_transfer(struct libusb_transfer *t)
 			(struct libusb_control_setup *)t->buffer;
 		unsigned char *payload = t->buffer + LIBUSB_CONTROL_SETUP_SIZE;
 		_Uint32t plen = s->wLength;
+		int in = (s->bmRequestType & 0x80) != 0;
 
-		flags = (s->bmRequestType & 0x80) ? URB_DIR_IN : URB_DIR_OUT;
+		if (dma_prepare(x, payload, (int)plen, in) != 0) {
+			usbd_free_urb(urb);
+			x->urb = NULL;
+			return LIBUSB_ERROR_NO_MEM;
+		}
+		flags = in ? URB_DIR_IN : URB_DIR_OUT;
 		flags |= URB_SHORT_XFER_OK;
 		r = usbd_setup_vendor(urb, flags, s->bRequest,
 		                      (uint16_t)s->bmRequestType, s->wValue,
-		                      s->wIndex, plen ? payload : NULL, plen);
+		                      s->wIndex, x->dma, plen);
 		break;
 	}
 	case LIBUSB_TRANSFER_TYPE_BULK:
 		flags = (t->endpoint & 0x80) ? URB_DIR_IN : URB_DIR_OUT;
 		flags |= URB_SHORT_XFER_OK;
-		r = usbd_setup_bulk(urb, flags, t->buffer, (_Uint32t)t->length);
+		if (dma_prepare(x, t->buffer, t->length,
+		                (t->endpoint & 0x80) != 0) != 0) {
+			usbd_free_urb(urb);
+			x->urb = NULL;
+			return LIBUSB_ERROR_NO_MEM;
+		}
+		r = usbd_setup_bulk(urb, flags, x->dma, (_Uint32t)t->length);
 		break;
 	case LIBUSB_TRANSFER_TYPE_INTERRUPT:
 		flags = (t->endpoint & 0x80) ? URB_DIR_IN : URB_DIR_OUT;
 		flags |= URB_SHORT_XFER_OK;
-		r = usbd_setup_interrupt(urb, flags, t->buffer, (_Uint32t)t->length);
+		if (dma_prepare(x, t->buffer, t->length,
+		                (t->endpoint & 0x80) != 0) != 0) {
+			usbd_free_urb(urb);
+			x->urb = NULL;
+			return LIBUSB_ERROR_NO_MEM;
+		}
+		r = usbd_setup_interrupt(urb, flags, x->dma, (_Uint32t)t->length);
 		break;
 	default:
 		usbd_free_urb(urb);
@@ -1278,6 +1617,7 @@ int libusb_submit_transfer(struct libusb_transfer *t)
 	if (r < 0) {
 		usbd_free_urb(urb);
 		x->urb = NULL;
+		dma_release(x, NULL, 0);
 		return LIBUSB_ERROR_IO;
 	}
 
@@ -1285,14 +1625,35 @@ int libusb_submit_transfer(struct libusb_transfer *t)
 	x->submitted = 1;
 	pthread_mutex_unlock(&g_lock);
 
-	r = usbd_io(urb, pipe, shim_urb_cb, x, (_Uint32t)t->timeout);
-	if (r < 0) {
-		pthread_mutex_lock(&g_lock);
-		x->submitted = 0;
-		pthread_mutex_unlock(&g_lock);
-		usbd_free_urb(urb);
-		x->urb = NULL;
-		return LIBUSB_ERROR_IO;
+	if (t->type == LIBUSB_TRANSFER_TYPE_CONTROL) {
+		pthread_attr_t attr;
+		pthread_t th;
+
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 64 * 1024);
+		r = pthread_create(&th, &attr, xfer_worker, x);
+		pthread_attr_destroy(&attr);
+		if (r != 0) {
+			pthread_mutex_lock(&g_lock);
+			x->submitted = 0;
+			pthread_mutex_unlock(&g_lock);
+			usbd_free_urb(urb);
+			x->urb = NULL;
+			dma_release(x, NULL, 0);
+			return LIBUSB_ERROR_NO_MEM;
+		}
+		pthread_detach(th);
+	} else {
+		r = usbd_io(urb, pipe, shim_urb_cb, x, (_Uint32t)t->timeout);
+		if (r < 0) {
+			pthread_mutex_lock(&g_lock);
+			x->submitted = 0;
+			pthread_mutex_unlock(&g_lock);
+			usbd_free_urb(urb);
+			x->urb = NULL;
+			dma_release(x, NULL, 0);
+			return LIBUSB_ERROR_IO;
+		}
 	}
 
 	return 0;
@@ -1351,6 +1712,12 @@ int libusb_handle_events_timeout(libusb_context *ctx, struct timeval *tv)
 		if (t->type == LIBUSB_TRANSFER_TYPE_CONTROL)
 			t->actual_length += (int)LIBUSB_CONTROL_SETUP_SIZE;
 
+		/* copy the DMA payload back into the caller's buffer */
+		if (t->type == LIBUSB_TRANSFER_TYPE_CONTROL)
+			dma_release(x, t->buffer, (int)LIBUSB_CONTROL_SETUP_SIZE);
+		else
+			dma_release(x, t->buffer, 0);
+
 		if (x->urb != NULL) {
 			usbd_free_urb(x->urb);
 			x->urb = NULL;
@@ -1379,12 +1746,83 @@ int libusb_handle_events(libusb_context *ctx)
 /* synchronous helpers                                                */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Synchronous URB submission.
+ *
+ * libusbdi delivers both usbd_connect hotplug events and URB completions on
+ * the same client-side event thread, so a sync transfer must never be issued
+ * from inside a hotplug callback: it would block the thread that has to run
+ * the completion callback.  g_event_thread records that thread on the first
+ * event so we can fail fast instead of deadlocking.
+ *
+ * io-usb on this target needs a different submission form per transfer
+ * type:
+ *   - control URBs only complete through the blocking form of usbd_io();
+ *     the callback form never reports back.
+ *   - bulk/interrupt URBs only complete through the callback form; the
+ *     blocking form returns immediately with USBD_STATUS_INPROG.
+ * Both forms only DMA correctly into a usbd_alloc() buffer, which is what
+ * dma_prepare() provides.
+ */
 static int sync_wait(struct shim_xfer *x)
 {
 	pthread_mutex_lock(&g_lock);
 	while (!x->done)
 		pthread_cond_wait(&g_cond, &g_lock);
 	pthread_mutex_unlock(&g_lock);
+	return 0;
+}
+
+static int sync_urb(struct shim_xfer *x, unsigned int timeout, int *out_len,
+                    int block)
+{
+	_Uint32t st = 0, l = 0;
+	int r;
+
+	if (g_event_thread_set && pthread_equal(pthread_self(), g_event_thread)) {
+		usbd_free_urb(x->urb);
+		x->urb = NULL;
+		dma_release(x, NULL, 0);
+		return LIBUSB_ERROR_NOT_SUPPORTED;
+	}
+
+	if (block) {
+		r = usbd_io(x->urb, x->pipe, NULL, NULL, (_Uint32t)timeout);
+		if (r < 0) {
+			usbd_free_urb(x->urb);
+			x->urb = NULL;
+			dma_release(x, NULL, 0);
+			return LIBUSB_ERROR_IO;
+		}
+		usbd_urb_status(x->urb, &st, &l);
+		x->urb_status = (int)st;
+		x->urb_len = (int)l;
+	} else {
+		x->done = 0;
+		if (getenv("SHIM_DEBUG") != NULL)
+			fprintf(stderr, "  [shim] sync_urb submit cb\n");
+		r = usbd_io(x->urb, x->pipe, shim_urb_cb, x, (_Uint32t)timeout);
+		if (getenv("SHIM_DEBUG") != NULL)
+			fprintf(stderr, "  [shim] sync_urb io r=%d errno=%d\n",
+			        r, errno);
+		if (r < 0) {
+			usbd_free_urb(x->urb);
+			x->urb = NULL;
+			dma_release(x, NULL, 0);
+			return LIBUSB_ERROR_IO;
+		}
+		sync_wait(x);
+	}
+
+	usbd_free_urb(x->urb);
+	x->urb = NULL;
+
+	if (out_len != NULL)
+		*out_len = x->urb_len;
+	if (map_status(x->urb_status, 0) != LIBUSB_TRANSFER_COMPLETED) {
+		dma_release(x, NULL, 0);
+		return LIBUSB_ERROR_IO;
+	}
 	return 0;
 }
 
@@ -1397,7 +1835,7 @@ int libusb_control_transfer(libusb_device_handle *h, uint8_t bmRequestType,
 	struct usbd_urb *urb;
 	struct shim_xfer x;
 	_Uint32t flags;
-	int r;
+	int r, len = 0, in;
 
 	if (h == NULL)
 		return LIBUSB_ERROR_INVALID_PARAM;
@@ -1410,33 +1848,33 @@ int libusb_control_transfer(libusb_device_handle *h, uint8_t bmRequestType,
 	if (urb == NULL)
 		return LIBUSB_ERROR_NO_MEM;
 
-	flags = (bmRequestType & 0x80) ? URB_DIR_IN : URB_DIR_OUT;
-	flags |= URB_SHORT_XFER_OK;
-	r = usbd_setup_vendor(urb, flags, bRequest, (uint16_t)bmRequestType,
-	                      wValue, wIndex, wLength ? data : NULL,
-	                      (_Uint32t)wLength);
-	if (r < 0) {
-		usbd_free_urb(urb);
-		return LIBUSB_ERROR_IO;
-	}
-
 	memset(&x, 0, sizeof(x));
 	x.urb = urb;
 	x.pipe = pipe;
 	x.sync = 1;
 
-	r = usbd_io(urb, pipe, shim_urb_cb, &x, (_Uint32t)timeout);
+	in = (bmRequestType & 0x80) != 0;
+	if (dma_prepare(&x, data, wLength, in) != 0) {
+		usbd_free_urb(urb);
+		return LIBUSB_ERROR_NO_MEM;
+	}
+
+	flags = in ? URB_DIR_IN : URB_DIR_OUT;
+	flags |= URB_SHORT_XFER_OK;
+	r = usbd_setup_vendor(urb, flags, bRequest, (uint16_t)bmRequestType,
+	                      wValue, wIndex, x.dma, (_Uint32t)wLength);
 	if (r < 0) {
 		usbd_free_urb(urb);
+		dma_release(&x, NULL, 0);
 		return LIBUSB_ERROR_IO;
 	}
 
-	sync_wait(&x);
-	usbd_free_urb(urb);
+	r = sync_urb(&x, timeout, &len, 1);
+	if (r != 0)
+		return r;
 
-	if (map_status(x.urb_status, 0) != LIBUSB_TRANSFER_COMPLETED)
-		return LIBUSB_ERROR_IO;
-	return x.urb_len;
+	dma_release(&x, data, 0);
+	return len;
 }
 
 static int sync_bulk_like(libusb_device_handle *h, unsigned char endpoint,
@@ -1447,7 +1885,7 @@ static int sync_bulk_like(libusb_device_handle *h, unsigned char endpoint,
 	struct usbd_urb *urb;
 	struct shim_xfer x;
 	_Uint32t flags;
-	int r;
+	int r, len = 0, in;
 
 	if (h == NULL || data == NULL)
 		return LIBUSB_ERROR_INVALID_PARAM;
@@ -1460,35 +1898,37 @@ static int sync_bulk_like(libusb_device_handle *h, unsigned char endpoint,
 	if (urb == NULL)
 		return LIBUSB_ERROR_NO_MEM;
 
-	flags = (endpoint & 0x80) ? URB_DIR_IN : URB_DIR_OUT;
-	flags |= URB_SHORT_XFER_OK;
-	if (interrupt)
-		r = usbd_setup_interrupt(urb, flags, data, (_Uint32t)length);
-	else
-		r = usbd_setup_bulk(urb, flags, data, (_Uint32t)length);
-	if (r < 0) {
-		usbd_free_urb(urb);
-		return LIBUSB_ERROR_IO;
-	}
-
 	memset(&x, 0, sizeof(x));
 	x.urb = urb;
 	x.pipe = pipe;
 	x.sync = 1;
 
-	r = usbd_io(urb, pipe, shim_urb_cb, &x, (_Uint32t)timeout);
+	in = (endpoint & 0x80) != 0;
+	if (dma_prepare(&x, data, length, in) != 0) {
+		usbd_free_urb(urb);
+		return LIBUSB_ERROR_NO_MEM;
+	}
+
+	flags = in ? URB_DIR_IN : URB_DIR_OUT;
+	flags |= URB_SHORT_XFER_OK;
+	if (interrupt)
+		r = usbd_setup_interrupt(urb, flags, x.dma, (_Uint32t)length);
+	else
+		r = usbd_setup_bulk(urb, flags, x.dma, (_Uint32t)length);
 	if (r < 0) {
 		usbd_free_urb(urb);
+		dma_release(&x, NULL, 0);
 		return LIBUSB_ERROR_IO;
 	}
 
-	sync_wait(&x);
-	usbd_free_urb(urb);
+	r = sync_urb(&x, timeout, &len, 0);
+	if (r != 0)
+		return r;
+
+	dma_release(&x, data, 0);
 
 	if (actual_length != NULL)
-		*actual_length = x.urb_len;
-	if (map_status(x.urb_status, 0) != LIBUSB_TRANSFER_COMPLETED)
-		return LIBUSB_ERROR_IO;
+		*actual_length = len;
 	return 0;
 }
 
@@ -1563,6 +2003,8 @@ int libusb_hotplug_register_callback(libusb_context *ctx,
 		for (i = 0; i < c->ndevices && nsnap < SHIM_MAX_DEVICES; i++) {
 			struct libusb_device *d = c->devices[i];
 
+			if (d->removed)
+				continue;
 			if (vendor_id != LIBUSB_HOTPLUG_MATCH_ANY &&
 			    vendor_id != (int)d->inst.ident.vendor)
 				continue;

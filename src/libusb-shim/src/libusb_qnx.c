@@ -1295,6 +1295,17 @@ static struct usbd_pipe *get_pipe(struct libusb_device_handle *h,
  * blocking form returns immediately with USBD_STATUS_INPROG for them.
  * Control URBs are the opposite (see sync_urb/xfer_worker).
  */
+/*
+ * libusb treats a timeout of 0 as "wait forever", but io-usb treats 0 as
+ * "do not wait" and completes the URB with USBD_STATUS_TIMEOUT immediately.
+ * aasdk reads with a 0 timeout, so translate it to a long finite wait;
+ * otherwise every read that finds no data already queued fails at once.
+ */
+static _Uint32t qnx_timeout(unsigned int t)
+{
+	return t == 0 ? 0x7FFFFFFFu : (_Uint32t)t;
+}
+
 static void shim_urb_cb(struct usbd_urb *urb, struct usbd_pipe *pipe,
                         void *handle)
 {
@@ -1308,6 +1319,11 @@ static void shim_urb_cb(struct usbd_urb *urb, struct usbd_pipe *pipe,
 	usbd_urb_status(urb, &status, &len);
 	if (getenv("SHIM_DEBUG") != NULL)
 		fprintf(stderr, "  [shim] urb_cb ep=%02x st=%x len=%u\n",
+		        x->t != NULL ? x->t->endpoint : 0,
+		        (unsigned)status, (unsigned)len);
+	else if (status & (USBD_STATUS_CMP_ERR | USBD_STATUS_TIMEOUT |
+	                   USBD_STATUS_ABORTED))
+		fprintf(stderr, "  [shim] urb_cb FAIL ep=%02x st=%x len=%u\n",
 		        x->t != NULL ? x->t->endpoint : 0,
 		        (unsigned)status, (unsigned)len);
 	x->urb_status = (int)status;
@@ -1332,7 +1348,7 @@ static void *xfer_worker(void *arg)
 	_Uint32t st = 0, l = 0;
 	int r;
 
-	r = usbd_io(x->urb, x->pipe, NULL, NULL, (_Uint32t)x->t->timeout);
+	r = usbd_io(x->urb, x->pipe, NULL, NULL, qnx_timeout(x->t->timeout));
 	if (r < 0) {
 		usbd_urb_status(x->urb, &st, &l);
 		fprintf(stderr, "  [shim] async io failed r=%d errno=%d st=%x len=%u "
@@ -1621,6 +1637,22 @@ int libusb_submit_transfer(struct libusb_transfer *t)
 		return LIBUSB_ERROR_IO;
 	}
 
+	if (getenv("SHIM_DEBUG") != NULL && (t->endpoint & 0x80) == 0 &&
+	    t->type != LIBUSB_TRANSFER_TYPE_CONTROL) {
+		unsigned n = t->length < 24 ? t->length : 24, i;
+		fprintf(stderr, "  [shim] send ep=%02x len=%u:",
+		        t->endpoint, t->length);
+		for (i = 0; i < n; ++i)
+			fprintf(stderr, " %02x", t->buffer[i]);
+		fprintf(stderr, "\n");
+	}
+
+	if (getenv("SHIM_DEBUG") != NULL && (t->endpoint & 0x80) != 0 &&
+	    t->type != LIBUSB_TRANSFER_TYPE_CONTROL) {
+		fprintf(stderr, "  [shim] recv ep=%02x len=%u submit\n",
+		        t->endpoint, t->length);
+	}
+
 	pthread_mutex_lock(&g_lock);
 	x->submitted = 1;
 	pthread_mutex_unlock(&g_lock);
@@ -1644,7 +1676,7 @@ int libusb_submit_transfer(struct libusb_transfer *t)
 		}
 		pthread_detach(th);
 	} else {
-		r = usbd_io(urb, pipe, shim_urb_cb, x, (_Uint32t)t->timeout);
+		r = usbd_io(urb, pipe, shim_urb_cb, x, qnx_timeout(t->timeout));
 		if (r < 0) {
 			pthread_mutex_lock(&g_lock);
 			x->submitted = 0;
@@ -1787,7 +1819,7 @@ static int sync_urb(struct shim_xfer *x, unsigned int timeout, int *out_len,
 	}
 
 	if (block) {
-		r = usbd_io(x->urb, x->pipe, NULL, NULL, (_Uint32t)timeout);
+		r = usbd_io(x->urb, x->pipe, NULL, NULL, qnx_timeout(timeout));
 		if (r < 0) {
 			usbd_free_urb(x->urb);
 			x->urb = NULL;
@@ -1801,7 +1833,7 @@ static int sync_urb(struct shim_xfer *x, unsigned int timeout, int *out_len,
 		x->done = 0;
 		if (getenv("SHIM_DEBUG") != NULL)
 			fprintf(stderr, "  [shim] sync_urb submit cb\n");
-		r = usbd_io(x->urb, x->pipe, shim_urb_cb, x, (_Uint32t)timeout);
+		r = usbd_io(x->urb, x->pipe, shim_urb_cb, x, qnx_timeout(timeout));
 		if (getenv("SHIM_DEBUG") != NULL)
 			fprintf(stderr, "  [shim] sync_urb io r=%d errno=%d\n",
 			        r, errno);

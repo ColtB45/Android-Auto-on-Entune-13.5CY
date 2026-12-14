@@ -525,12 +525,36 @@ void libusb_exit(libusb_context *ctx)
 	 * usbd_disconnect()/usbd_detach() can block, so they must run
 	 * without g_lock held: the io-usb event thread takes g_lock.
 	 */
-	if (conn != NULL)
-		usbd_disconnect(conn);
-	for (i = 0; i < n; i++)
+	if (getenv("SHIM_DEBUG") != NULL)
+		fprintf(stderr, "  [shim] exit: conn=%p udevs=%d devs=%d\n",
+		        (void *)conn, n, nd);
+	/*
+	 * Detach every device before disconnecting the connection.
+	 * usbd_disconnect() tears down the io-usb client and invalidates
+	 * the usbd_device handles it handed out, so a usbd_detach() that
+	 * runs afterwards dereferences freed memory and faults.  The
+	 * reset path never hit this because libusb_close() had already
+	 * detached its device, leaving nothing for libusb_exit() to do.
+	 */
+	for (i = 0; i < n; i++) {
+		if (getenv("SHIM_DEBUG") != NULL)
+			fprintf(stderr, "  [shim] exit: detach %d (%p)\n", i,
+			        (void *)udevs[i]);
 		usbd_detach(udevs[i]);
+	}
+	if (conn != NULL) {
+		if (getenv("SHIM_DEBUG") != NULL)
+			fprintf(stderr, "  [shim] exit: disconnecting\n");
+		usbd_disconnect(conn);
+		if (getenv("SHIM_DEBUG") != NULL)
+			fprintf(stderr, "  [shim] exit: disconnected\n");
+	}
+	if (getenv("SHIM_DEBUG") != NULL)
+		fprintf(stderr, "  [shim] exit: freeing devices\n");
 	for (i = 0; i < nd; i++)
 		free(devs[i]);
+	if (getenv("SHIM_DEBUG") != NULL)
+		fprintf(stderr, "  [shim] exit: done\n");
 }
 
 void libusb_set_debug(libusb_context *ctx, int level)

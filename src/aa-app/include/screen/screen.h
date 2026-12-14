@@ -24,6 +24,7 @@ typedef void *screen_buffer_t;
 typedef void *screen_display_t;
 typedef void *screen_pixmap_t;
 typedef void *screen_event_t;
+typedef void *screen_device_t;
 
 /* Context / window types */
 #define SCREEN_APPLICATION_CONTEXT 0
@@ -37,6 +38,8 @@ typedef void *screen_event_t;
  * single-int property and reading it back yields only the width.
  */
 #define SCREEN_PROPERTY_BUFFER_SIZE   5
+#define SCREEN_PROPERTY_BUTTONS       6
+#define SCREEN_PROPERTY_DEVICE        10
 #define SCREEN_PROPERTY_FORMAT        14
 #define SCREEN_PROPERTY_ID_STRING     20
 #define SCREEN_PROPERTY_DISPLAY       11
@@ -53,6 +56,33 @@ typedef void *screen_event_t;
 #define SCREEN_PROPERTY_ZORDER        54
 #define SCREEN_PROPERTY_DISPLAY_COUNT 59
 #define SCREEN_PROPERTY_DISPLAYS      60
+#define SCREEN_PROPERTY_FLAGS         25
+#define SCREEN_PROPERTY_MODIFIERS     26
+#define SCREEN_PROPERTY_SCAN          27
+#define SCREEN_PROPERTY_SYM           28
+#define SCREEN_PROPERTY_SOURCE_POSITION 41
+#define SCREEN_PROPERTY_TYPE          47
+#define SCREEN_PROPERTY_TOUCH_ID      73
+#define SCREEN_PROPERTY_TIMESTAMP     78
+#define SCREEN_PROPERTY_SEQUENCE_ID   79
+#define SCREEN_PROPERTY_FOCUS         84
+#define SCREEN_PROPERTY_MTOUCH_FOCUS  85
+#define SCREEN_PROPERTY_POINTER_FOCUS 86
+#define SCREEN_PROPERTY_ID            87
+#define SCREEN_PROPERTY_MOUSE_WHEEL   94
+
+/* Event types */
+#define SCREEN_EVENT_NONE            0
+#define SCREEN_EVENT_POINTER         6
+#define SCREEN_EVENT_KEYBOARD        7
+#define SCREEN_EVENT_MTOUCH_PRETOUCH 99
+#define SCREEN_EVENT_MTOUCH_TOUCH    100
+#define SCREEN_EVENT_MTOUCH_MOVE     101
+#define SCREEN_EVENT_MTOUCH_RELEASE  102
+
+/* Pointer buttons */
+#define SCREEN_MOUSE_BUTTON_LEFT  1
+#define SCREEN_MOUSE_BUTTON_RIGHT 4
 
 /* Pixel formats */
 #define SCREEN_FORMAT_RGBA8888 8
@@ -109,6 +139,18 @@ int screen_read_display(screen_display_t disp, screen_buffer_t buf, int count,
                          const int *rects, int flags);
 int screen_fill(screen_context_t ctx, screen_buffer_t buf, const int *attribs);
 int screen_flush_context(screen_context_t ctx, int flags);
+
+/* Input events.  The timeout is in nanoseconds: 0 polls, -1 blocks. */
+int screen_create_event(screen_event_t *ev);
+int screen_destroy_event(screen_event_t ev);
+int screen_get_event(screen_context_t ctx, screen_event_t ev, uint64_t timeout);
+int screen_get_event_property_iv(screen_event_t ev, int prop, int *val);
+int screen_get_event_property_pv(screen_event_t ev, int prop, void **val);
+
+/* Input devices */
+int screen_get_device_property_iv(screen_device_t dev, int prop, int *val);
+int screen_get_device_property_cv(screen_device_t dev, int prop, int len,
+                                    char *val);
 
 #ifdef __cplusplus
 }

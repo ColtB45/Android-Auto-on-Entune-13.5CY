@@ -273,15 +273,33 @@ int main(int argc, char **argv) {
                 const char *d = getenv("DUMP_FRAME");
                 if (d != NULL && atoi(d) == frames) {
                     char path[64];
+                    FILE *o;
+                    const unsigned char *yp = (const unsigned char *)b->pv_y_buf;
+                    const unsigned char *up = (const unsigned char *)b->pv_u_buf;
+                    const unsigned char *vp = (const unsigned char *)b->pv_v_buf;
                     snprintf(path, sizeof(path), "/map/f%d.y", frames);
-                    FILE *o = fopen(path, "wb");
+                    o = fopen(path, "wb");
                     if (o != NULL) {
-                        const unsigned char *yp = (const unsigned char *)b->pv_y_buf;
                         for (UWORD32 r = 0; r < b->u4_y_ht; r++)
                             fwrite(yp + r * b->u4_y_strd, 1, b->u4_y_wd, o);
                         fclose(o);
-                        printf("dumped %s\n", path);
                     }
+                    snprintf(path, sizeof(path), "/map/f%d.u", frames);
+                    o = fopen(path, "wb");
+                    if (o != NULL) {
+                        for (UWORD32 r = 0; r < b->u4_y_ht / 2; r++)
+                            fwrite(up + r * b->u4_u_strd, 1, b->u4_y_wd / 2, o);
+                        fclose(o);
+                    }
+                    snprintf(path, sizeof(path), "/map/f%d.v", frames);
+                    o = fopen(path, "wb");
+                    if (o != NULL) {
+                        for (UWORD32 r = 0; r < b->u4_y_ht / 2; r++)
+                            fwrite(vp + r * b->u4_u_strd, 1, b->u4_y_wd / 2, o);
+                        fclose(o);
+                    }
+                    printf("dumped f%d .y/.u/.v ystrd=%u ustrd=%u\n", frames,
+                           b->u4_y_strd, b->u4_u_strd);
                 }
             }
         }

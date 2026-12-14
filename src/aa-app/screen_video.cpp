@@ -447,9 +447,12 @@ void ScreenVideo::present(const uint8_t *y, const uint8_t *u, const uint8_t *v,
       const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
       const int b = (298 * c + 516 * d + 128) >> 8;
       uint8_t *p = drow + (size_t)dx * 4;
-      p[0] = clamp8(r);
+      /* The panel scans out B,G,R,A even though the window is declared
+       * SCREEN_FORMAT_RGBA8888 (verified with tools/color_bars: the
+       * panel shows blue where the buffer holds red). */
+      p[0] = clamp8(b);
       p[1] = clamp8(g);
-      p[2] = clamp8(b);
+      p[2] = clamp8(r);
       p[3] = 0xFF;
     }
   }

@@ -133,12 +133,24 @@ int main(int argc, char **argv) {
   }
   int bw = bsize[0] > 0 ? bsize[0] : w;
   int bh = bsize[1] > 0 ? bsize[1] : h;
+  /* The panel scans out B,G,R,A even though the buffer is declared
+   * SCREEN_FORMAT_RGBA8888, so swap R and B to write a true RGBA file. */
+  unsigned char *row = malloc((size_t)bw * 4);
+  if (row == 0) return 1;
   for (int y = 0; y < bh; ++y) {
-    if (write(fd, (char *)ptr + y * stride, bw * 4) != bw * 4) {
+    const unsigned char *src = (const unsigned char *)ptr + (size_t)y * stride;
+    for (int x = 0; x < bw; ++x) {
+      row[x * 4 + 0] = src[x * 4 + 2];
+      row[x * 4 + 1] = src[x * 4 + 1];
+      row[x * 4 + 2] = src[x * 4 + 0];
+      row[x * 4 + 3] = src[x * 4 + 3];
+    }
+    if (write(fd, row, bw * 4) != bw * 4) {
       printf("write failed at row %d\n", y);
       break;
     }
   }
+  free(row);
   close(fd);
   printf("wrote %s %dx%d\n", path, bw, bh);
 

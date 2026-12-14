@@ -30,6 +30,7 @@
  */
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdarg>
@@ -39,9 +40,13 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <boost/asio.hpp>
 #include <libusb.h>
@@ -79,6 +84,8 @@
 #include <aap_protobuf/service/control/message/ChannelOpenResponse.pb.h>
 #include <aap_protobuf/service/control/message/ServiceDiscoveryResponse.pb.h>
 #include <aap_protobuf/service/inputsource/InputSourceService.pb.h>
+#include <aap_protobuf/service/inputsource/message/InputReport.pb.h>
+#include <aap_protobuf/service/inputsource/message/TouchEvent.pb.h>
 #include <aap_protobuf/service/inputsource/message/TouchScreenType.pb.h>
 #include <aap_protobuf/service/media/shared/message/Config.pb.h>
 #include <aap_protobuf/service/media/shared/message/MediaCodecType.pb.h>
@@ -468,9 +475,174 @@ class InputSource
     logf("input: channel error: %s", e.what());
   }
 
+  /*
+   * Inject one touch point into the projection.
+   *
+   * Coordinates are in the 800x480 video space the SDP advertises, and
+   * action is a PointerAction value: 0 down, 1 up, 2 move.  The phone
+   * treats a down/up pair as a tap, so a click is two reports.
+   *
+   * Must be called on the input strand; the caller (TouchFifo) already
+   * runs there.
+   */
+  void sendTouch(int x, int y, int action) {
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= kDisplayWidth) x = kDisplayWidth - 1;
+    if (y >= kDisplayHeight) y = kDisplayHeight - 1;
+
+    aap_protobuf::service::inputsource::message::InputReport report;
+    report.set_timestamp(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+
+    auto *touch = report.mutable_touch_event();
+    auto *pointer = touch->add_pointer_data();
+    pointer->set_x(static_cast<uint32_t>(x));
+    pointer->set_y(static_cast<uint32_t>(y));
+    pointer->set_pointer_id(0);
+    touch->set_action_index(0);
+    touch->set_action(
+        static_cast<aap_protobuf::service::inputsource::message::PointerAction>(
+            action));
+
+    logf("input: touch (%d,%d) action %d", x, y, action);
+
+    auto promise = aasdk::channel::SendPromise::defer(strand_);
+    promise->then([]() {},
+                  [](const aasdk::error::Error &e) {
+                    logf("input: touch report failed: %s", e.what());
+                  });
+    service_->sendInputReport(report, std::move(promise));
+  }
+
  private:
   boost::asio::io_service::strand &strand_;
   aasdk::channel::inputsource::IInputSourceService::Pointer service_;
+};
+
+/*
+ * Touch injection from a command file.
+ *
+ * The 13.5CY panel is an Atmel mXT540E on /dev/i2c4, polled by
+ * vehicle.exe and republished through the ACUA Switch Manager IPC.
+ * That listener is not wired up yet, so for now touches are injected by
+ * appending lines to /map/touch.cmd:
+ *
+ *   echo "400 240 down" >> /map/touch.cmd
+ *   echo "400 240 up"   >> /map/touch.cmd
+ *
+ * x and y are in the 800x480 projection space.  The file is read with a
+ * tracked offset and never truncated, so appends from a shell are
+ * race-free.  This drives the exact InputReport path the panel will
+ * use, so the AA side can be validated against the phone before the
+ * panel listener exists.
+ */
+class TouchFifo : public std::enable_shared_from_this<TouchFifo> {
+ public:
+  TouchFifo(boost::asio::io_service::strand &strand,
+            boost::asio::io_service &ioService,
+            std::shared_ptr<InputSource> input)
+      : strand_(strand), timer_(ioService), input_(std::move(input)) {}
+
+  void start() {
+    const char *path = "/map/touch.cmd";
+
+    fd_ = ::open(path, O_RDONLY | O_CREAT, 0666);
+    if (fd_ < 0) {
+      logf("touch: open(%s) failed: errno %d", path, errno);
+      return;
+    }
+
+    /* Skip anything left over from a previous run. */
+    offset_ = ::lseek(fd_, 0, SEEK_END);
+    if (offset_ < 0) {
+      offset_ = 0;
+    }
+
+    logf("touch: listening on %s at offset %ld", path, (long)offset_);
+    schedulePoll();
+  }
+
+ private:
+  void schedulePoll() {
+    timer_.expires_from_now(boost::posix_time::milliseconds(50));
+    timer_.async_wait(strand_.wrap(
+        [self = shared_from_this()](const boost::system::error_code &ec) {
+          if (ec) {
+            return;
+          }
+          self->poll();
+          self->schedulePoll();
+        }));
+  }
+
+  void poll() {
+    off_t end = ::lseek(fd_, 0, SEEK_END);
+    if (end < 0) {
+      return;
+    }
+
+    /* A shell redirect that truncates the file resets our position. */
+    if (end < offset_) {
+      offset_ = 0;
+    }
+    if (end == offset_) {
+      return;
+    }
+
+    ::lseek(fd_, offset_, SEEK_SET);
+
+    char buf[256];
+    for (;;) {
+      ssize_t n = ::read(fd_, buf, sizeof(buf));
+      if (n <= 0) {
+        break;
+      }
+      offset_ += n;
+      for (ssize_t i = 0; i < n; ++i) {
+        if (buf[i] == '\n' || buf[i] == '\r') {
+          if (!line_.empty()) {
+            handleLine();
+            line_.clear();
+          }
+        } else if (line_.size() < 64) {
+          line_.push_back(buf[i]);
+        }
+      }
+    }
+  }
+
+  void handleLine() {
+    int x = 0, y = 0;
+    char action[16] = {0};
+    if (std::sscanf(line_.c_str(), "%d %d %15s", &x, &y, action) != 3) {
+      logf("touch: bad command '%s'", line_.c_str());
+      return;
+    }
+
+    int code;
+    if (std::strcmp(action, "down") == 0) {
+      code = 0;
+    } else if (std::strcmp(action, "up") == 0) {
+      code = 1;
+    } else if (std::strcmp(action, "move") == 0) {
+      code = 2;
+    } else {
+      logf("touch: unknown action '%s'", action);
+      return;
+    }
+
+    input_->sendTouch(x, y, code);
+  }
+
+  boost::asio::io_service::strand &strand_;
+  boost::asio::deadline_timer timer_;
+  std::shared_ptr<InputSource> input_;
+  int fd_ = -1;
+  off_t offset_ = 0;
+  std::string line_;
 };
 
 /*
@@ -981,6 +1153,8 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
           guidanceStrand_, messenger_,
           aasdk::messenger::ChannelId::MEDIA_SINK_GUIDANCE_AUDIO, "guidance");
       inputSource_ = std::make_shared<InputSource>(inputStrand_, messenger_);
+      touchFifo_ = std::make_shared<TouchFifo>(inputStrand_, ioService_,
+                                               inputSource_);
       microphoneSource_ =
           std::make_shared<MicrophoneSource>(microphoneStrand_, messenger_);
       mediaPlayback_ =
@@ -1465,6 +1639,9 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     audioSink_->start();
     guidanceSink_->start();
     inputSource_->start();
+    if (touchFifo_) {
+      touchFifo_->start();
+    }
     microphoneSource_->start();
     mediaPlayback_->start();
   }
@@ -1556,6 +1733,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
   std::shared_ptr<AudioSink> audioSink_;
   std::shared_ptr<AudioSink> guidanceSink_;
   std::shared_ptr<InputSource> inputSource_;
+  std::shared_ptr<TouchFifo> touchFifo_;
   std::shared_ptr<MicrophoneSource> microphoneSource_;
   std::shared_ptr<MediaPlayback> mediaPlayback_;
 
@@ -1693,15 +1871,23 @@ int main(int argc, char **argv) {
 
   logf("shutting down");
   hub->cancel();
+  logf("shutdown: hub cancelled");
   work.reset();
+  logf("shutdown: work reset");
   ioService.stop();
+  logf("shutdown: io_service stopped");
 
   asioThread.join();
+  logf("shutdown: asio thread joined");
   usbThread.join();
+  logf("shutdown: usb thread joined");
 
   session.reset();
+  logf("shutdown: session reset");
   hub.reset();
+  logf("shutdown: hub reset");
   libusb_exit(context);
+  logf("shutdown: libusb exited");
 
   logf("done");
   return 0;

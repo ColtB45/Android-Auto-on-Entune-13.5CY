@@ -1,15 +1,9 @@
 #!/bin/sh
 
 # Please save this file with " LF " line terminators.
-#
-# Runs as root:
-#   decode /fs/U0/HfofshbSnnk.ti /tmp/GenericTool.sh
-#   sh /tmp/GenericTool.sh &
-#
-# Create HfofshbSnnk.ti by XOR'ing this file. Placing HfofshbSnnk.ti in the root of a FAT32
-# formated flash drive. Place the drive in the radio and turn the car on. The full backup
-# can take from 17 to 23 minutes and consumes ~3.7GB:
-#   entune_encode.py INFILE  HfofshbSnnk.ti
+# Created with:
+# cat > /fs/U0/HfofshbSnnk.ti.in
+# decode /fs/U0/HfofshbSnnk.ti.in /fs/U0/HfofshbSnnk.ti
 #
 # All output is written into
 #   /fs/U0/<Platform code>_<serial>
@@ -18,6 +12,22 @@
 LC_ALL=C
 LANG=C
 export LC_ALL LANG
+
+# Start Network and SSH
+for f in /fs/U0/ssh/start_ssh.sh /map/ssh/start_ssh.sh ; do
+	if test -f "$f" ;then
+		sh "$f" &
+		break
+	fi
+done
+
+# Start Android Auto
+for f in /fs/U0/aa-app /map/aa-app ; do
+	if test -f "$f" ;then
+		"$f" &
+		break
+	fi
+done
 
 # ---------------------------------------------------------------------------
 # Locate the per-unit NVRAM (SPID) directory.
@@ -258,90 +268,90 @@ else
 	echo Dumping eMMC took $SECONDS seconds... >> "$OUT/sd0.dump.log" 2>&1
 	echo Dumping eMMC took $SECONDS seconds...
 
-        # ---------------------------------------------------------------------------
-        # Always kill the Panasonic dumphandler before running anything that might
-        # crash. /fs/sd0/dumper watches # /proc/dumper, writes a core, then calls
-        # _sys_UpManage → #### HARD RESET !! ####. A crashing probe therefore
-        # reboots the head unit.
-        # ---------------------------------------------------------------------------
-        kill -9 $(pidin -p dumper arg | awk '/\/fs\/sd0\/dumper/ {print $1}')
+	# ---------------------------------------------------------------------------
+	# Always kill the Panasonic dumphandler before running anything that might
+	# crash. /fs/sd0/dumper watches # /proc/dumper, writes a core, then calls
+	# _sys_UpManage → #### HARD RESET !! ####. A crashing probe therefore
+	# reboots the head unit.
+	# ---------------------------------------------------------------------------
+	kill -9 $(pidin -p dumper arg | awk '/\/fs\/sd0\/dumper/ {print $1}')
 
-        # Safe procnto-only runtime state (pidin fds omitted to avoid watchdog reset)
-        echo Getting runtime pidin state...
-        {
-                echo "=== pidin info ==="
-                pidin info
-                echo "=== pidin arg ==="
-                pidin arg
-                echo "=== pidin env ==="
-                pidin env
-                echo "=== pidin irqs ==="
-                pidin irqs
-                echo "=== pidin mem ==="
-                pidin mem
-                echo "=== pidin pmem ==="
-                pidin pmem
-                echo "=== pidin backtrace ==="
-                pidin backtrace
-                echo "=== pidin channels ==="
-                pidin channels
-                echo "=== pidin extsched ==="
-                pidin extsched
-                echo "=== pidin fam ==="
-                pidin fam
-                echo "=== pidin fds ==="
-                pidin fds
-                echo "=== pidin flags ==="
-                pidin flags
-                echo "=== pidin map ==="
-                pidin map
-                echo "=== pidin net ==="
-                pidin net
-                echo "=== pidin rc ==="
-                pidin rc
-                echo "=== pidin regs ==="
-                pidin regs
-                echo "=== pidin rmasks ==="
-                pidin rmasks
-                echo "=== pidin sched ==="
-                pidin sched
-                echo "=== pidin sig ==="
-                pidin sig
-                echo "=== pidin sess ==="
-                pidin sess
-                echo "=== pidin threads ==="
-                pidin threads
-                echo "=== pidin timers ==="
-                pidin timers
-                echo "=== pidin times ==="
-                pidin times
-                echo "=== pidin ttimes ==="
-                pidin ttimes
-                echo "=== pidin user ==="
-                pidin user
-                echo "=== pidin syspage=system_private ==="
-                pidin syspage=system_private
-                echo "=== pidin syspage=qtime ==="
-                pidin syspage=qtime
-                echo "=== pidin syspage=callout ==="
-                pidin syspage=callout
-                echo "=== pidin syspage=cpuinfo ==="
-                pidin syspage=cpuinfo
-                echo "=== pidin syspage=cacheattr ==="
-                pidin syspage=cacheattr
-                echo "=== pidin syspage=asinfo ==="
-                pidin syspage=asinfo
-                echo "=== pidin syspage=hwinfo ==="
-                pidin syspage=hwinfo
-                echo "=== pidin syspage=typed_strings ==="
-                pidin syspage=typed_strings
-                echo "=== pidin syspage=strings ==="
-                pidin syspage=strings
-                echo "=== pidin syspage=intrinfo ==="
-                pidin syspage=intrinfo
-                echo "=== pidin syspage=smp ==="
-                pidin syspage=smp
-        } > "$OUT/pidin_runtime.log" 2>&1
+	# Safe procnto-only runtime state (pidin fds omitted to avoid watchdog reset)
+	echo Getting runtime pidin state...
+	{
+		echo "=== pidin info ==="
+		pidin info
+		echo "=== pidin arg ==="
+		pidin arg
+		echo "=== pidin env ==="
+		pidin env
+		echo "=== pidin irqs ==="
+		pidin irqs
+		echo "=== pidin mem ==="
+		pidin mem		
+		echo "=== pidin pmem ==="
+		pidin pmem
+		echo "=== pidin backtrace ==="
+		pidin backtrace
+		echo "=== pidin channels ==="
+		pidin channels
+		echo "=== pidin extsched ==="
+		pidin extsched
+		echo "=== pidin fam ==="
+		pidin fam
+		echo "=== pidin fds ==="
+		pidin fds
+		echo "=== pidin flags ==="
+		pidin flags
+		echo "=== pidin map ==="
+		pidin map
+		echo "=== pidin net ==="
+		pidin net
+		echo "=== pidin rc ==="
+		pidin rc
+		echo "=== pidin regs ==="
+		pidin regs
+		echo "=== pidin rmasks ==="
+		pidin rmasks
+		echo "=== pidin sched ==="
+		pidin sched
+		echo "=== pidin sig ==="
+		pidin sig
+		echo "=== pidin sess ==="
+		pidin sess
+		echo "=== pidin threads ==="
+		pidin threads
+		echo "=== pidin timers ==="
+		pidin timers
+		echo "=== pidin times ==="
+		pidin times
+		echo "=== pidin ttimes ==="
+		pidin ttimes
+		echo "=== pidin user ==="
+		pidin user
+		echo "=== pidin syspage=system_private ==="
+		pidin syspage=system_private
+		echo "=== pidin syspage=qtime ==="
+		pidin syspage=qtime
+		echo "=== pidin syspage=callout ==="
+		pidin syspage=callout
+		echo "=== pidin syspage=cpuinfo ==="
+		pidin syspage=cpuinfo
+		echo "=== pidin syspage=cacheattr ==="
+		pidin syspage=cacheattr
+		echo "=== pidin syspage=asinfo ==="
+		pidin syspage=asinfo
+		echo "=== pidin syspage=hwinfo ==="
+		pidin syspage=hwinfo
+		echo "=== pidin syspage=typed_strings ==="
+		pidin syspage=typed_strings
+		echo "=== pidin syspage=strings ==="
+		pidin syspage=strings
+		echo "=== pidin syspage=intrinfo ==="
+		pidin syspage=intrinfo
+		echo "=== pidin syspage=smp ==="
+		pidin syspage=smp		
+	} > "$OUT/pidin_runtime.log" 2>&1
 
 	# Mark done
 	SECONDS=$((BAKSECONDS + SECONDS))

@@ -482,7 +482,7 @@ class InputSource
    * action is a PointerAction value: 0 down, 1 up, 2 move.  The phone
    * treats a down/up pair as a tap, so a click is two reports.
    *
-   * Must be called on the input strand; the caller (TouchFifo) already
+   * Must be called on the input strand; the caller (TouchCommandFile) already
    * runs there.
    */
   void sendTouch(int x, int y, int action) {
@@ -539,9 +539,9 @@ class InputSource
  * use, so the AA side can be validated against the phone before the
  * panel listener exists.
  */
-class TouchFifo : public std::enable_shared_from_this<TouchFifo> {
+class TouchCommandFile : public std::enable_shared_from_this<TouchCommandFile> {
  public:
-  TouchFifo(boost::asio::io_service::strand &strand,
+  TouchCommandFile(boost::asio::io_service::strand &strand,
             boost::asio::io_service &ioService,
             std::shared_ptr<InputSource> input)
       : strand_(strand), timer_(ioService), input_(std::move(input)) {}
@@ -1153,7 +1153,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
           guidanceStrand_, messenger_,
           aasdk::messenger::ChannelId::MEDIA_SINK_GUIDANCE_AUDIO, "guidance");
       inputSource_ = std::make_shared<InputSource>(inputStrand_, messenger_);
-      touchFifo_ = std::make_shared<TouchFifo>(inputStrand_, ioService_,
+      touchCommands_ = std::make_shared<TouchCommandFile>(inputStrand_, ioService_,
                                                inputSource_);
       microphoneSource_ =
           std::make_shared<MicrophoneSource>(microphoneStrand_, messenger_);
@@ -1639,8 +1639,8 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     audioSink_->start();
     guidanceSink_->start();
     inputSource_->start();
-    if (touchFifo_) {
-      touchFifo_->start();
+    if (touchCommands_) {
+      touchCommands_->start();
     }
     microphoneSource_->start();
     mediaPlayback_->start();
@@ -1733,7 +1733,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
   std::shared_ptr<AudioSink> audioSink_;
   std::shared_ptr<AudioSink> guidanceSink_;
   std::shared_ptr<InputSource> inputSource_;
-  std::shared_ptr<TouchFifo> touchFifo_;
+  std::shared_ptr<TouchCommandFile> touchCommands_;
   std::shared_ptr<MicrophoneSource> microphoneSource_;
   std::shared_ptr<MediaPlayback> mediaPlayback_;
 

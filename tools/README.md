@@ -139,10 +139,59 @@ Both unregister cleanly on timeout, `SIGINT` or `SIGTERM`.  A `-5` from
 `Sw_Manager_registerListener_Touch()` means `vehicle.exe`'s 30-entry table
 is full; the tools report it and stop rather than looping.
 
+`touch_overlay` also takes options:
+
+| Option | Effect |
+| :--- | :--- |
+| `-t`, `--takeover` | Snapshot `vehicle.exe`'s listener table to `/tmp/touch_regs.bak`, unregister every other group-`0x80000040` subscriber, then register ours.  Everything removed is registered again on exit. |
+| `-r`, `--restore` | Do not run: put back any touch listener missing from the live table, using the snapshot.  Idempotent, so it is safe after a crash or `SIGKILL`. |
+| `-T`, `--regtest` | Snapshot, unregister, restore, then diff the table against the snapshot.  Proves the restore path without running the overlay. |
+| `--only <pno>` | With `--regtest`, restrict the unregister step to one node. |
+| `-q`, `--quiet` | Suppress the per-message line. |
+
+```bash
+./touch_overlay 120 --takeover          # take the panel from the stock UI
+./touch_overlay --regtest --only 0x0444  # restore self-test, one node
+./touch_overlay --restore                # recover after a crash
+```
+
 ### Note on input pass-through
 
 The `0x210` broadcast is a **fan-out**: `vehicle.exe` sends an identical copy
 to every registered node, and no subscriber can consume or suppress a
 message for the others.  A diagnostic listener therefore does not stop the
-stock UI from reacting to the same touch.  Blocking the native UI would
-require removing its registration, not adding one of our own.
+stock UI from reacting to the same touch.  `--takeover` is the answer: it
+removes the other subscribers instead of adding one of our own.
+
+### Takeover details
+
+`vehicle.exe` keeps a 30-entry listener table at `0x14a7a8` (count at
+`0x14a7a4`, stride `0x18`).  Only two processes subscribe to touch:
+
+| pno | process | entries |
+| :--- | :--- | :--- |
+| `0x01f0` | `kingdom.exe` | one local (`+0x10 = 1`) and one normal (`+0x10 = 0`, 50 ms, 800x480) |
+| `0x0444` | `naviproxy.exe` | one normal (20 ms, 800x480) |
+
+`Sw_Manager_DeliveryEntry(pno, 0x80000040, 2, ...)` removes **all**
+group-`0x80000040` entries for a pno and leaves its other groups
+(`0x80000041`, `0x80000042`) alone, because the unregister path matches on
+pno *and* group.
+
+Restoring needs the right API per entry, since the two registration paths
+differ in the `+0x10` byte:
+
+| cmd | handler | `+0x10` | interval/res |
+| :--- | :--- | :--- | :--- |
+| `0x104` | `FUN_001247e4` | `0` | kept |
+| `0x106` | `FUN_00124614` | `1` | forced to 0 |
+
+So `--takeover` calls `_Z24Sw_Manager_DeliveryEntrytjhhttt` for normal
+entries and `Sw_Manager_DeliveryEntry_Local` for local ones.  Using the
+normal call for kingdom's local entry would silently turn it into a second
+`0x210` subscriber.  A `--regtest` run reports `0 field difference(s)`.
+
+The snapshot lives in `/tmp` on purpose: it only has to survive the process,
+and a reboot rebuilds the table from scratch anyway.  Restored entries append
+to the end of the table, so their index and the order of the group chain can
+change; nothing in the dispatch path depends on either.

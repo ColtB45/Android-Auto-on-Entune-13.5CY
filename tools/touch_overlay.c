@@ -1,10 +1,26 @@
 /* touch_overlay: fullscreen live touch diagnostic for the 13.5CY panel.
  *
- * usage: touch_overlay [seconds] [pno] [zorder]
+ * usage: touch_overlay [seconds] [pno] [zorder] [options]
  *
  *   seconds  bounded run time, default 120
  *   pno      ACUA node number, default 0x7f02
  *   zorder   Screen z-order, default 2000000 (above aa-app's 1000000)
+ *
+ * options
+ *
+ *   -t, --takeover   before registering, snapshot every native touch
+ *                    listener out of vehicle.exe's table and unregister
+ *                    it, so the stock UI stops reacting to the panel.
+ *                    Everything removed is re-registered on exit.
+ *   -r, --restore    do not run: read /tmp/touch_regs.bak and put back
+ *                    any touch listener that is missing from the live
+ *                    table.  Use this after a crash or SIGKILL.
+ *   -T, --regtest    do not run: snapshot, unregister, restore, then
+ *                    diff the table against the snapshot.  Proves the
+ *                    restore path without running the overlay.
+ *   --only <pno>     with --regtest, restrict the unregister step to
+ *                    one node.
+ *   -q, --quiet      suppress the per-message line.
  *
  * What it does
  *
@@ -17,6 +33,18 @@
  *      for our own pno, then register ONCE with
  *      Sw_Manager_registerListener_Touch(pno, 100, 800, 480).
  *      -5 means the table is full: report and stop, never loop.
+ *
+ *   2b. With --takeover, read vehicle.exe's listener table through
+ *      /proc/<pid>/as, write it to /tmp/touch_regs.bak, and unregister
+ *      every other node that listens to group 0x80000040.  That is the
+ *      whole native touch path: kingdom.exe (0x01f0) and naviproxy.exe
+ *      (0x0444).  Their other groups (0x80000041/0x80000042) are left
+ *      alone, because Sw_Manager_DeliveryEntry(op=2) matches on pno AND
+ *      group.  On exit the removed entries are registered again, with
+ *      Sw_Manager_DeliveryEntry_Local for the entries whose +0x10 byte
+ *      is 1: vehicle.exe has two registration paths and they differ
+ *      only in that byte, so a normal call would silently convert
+ *      kingdom.exe's local listener into a second 0x210 subscriber.
  *
  *   3. Open an 800x480 libscreen window at the requested z-order and paint
  *      a live view of the panel:
@@ -62,6 +90,8 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
 
 #include <screen/screen.h>
 
@@ -90,6 +120,8 @@ typedef void (*fn_unreg)(unsigned short);
 typedef int  (*fn_delivery)(unsigned short, unsigned, unsigned char,
                             unsigned char, unsigned short, unsigned short,
                             unsigned short);
+typedef int  (*fn_delivery_local)(unsigned short, unsigned, unsigned char,
+                                  unsigned char);
 typedef int  (*fn_rcv)(unsigned short, unsigned short, void *, int);
 typedef int  (*fn_regnode)(unsigned, int, int);
 
@@ -431,6 +463,274 @@ static void render(unsigned short pno)
     text(10, SCR_H - 20, 1, buf, 170, 180, 200);
 }
 
+/* ---- native listener table ------------------------------------------ */
+
+#define REG_COUNT   0x14a7a4u   /* u16 entry count in vehicle.exe */
+#define REG_BASE    0x14a7a8u   /* 30 records, stride 0x18 */
+#define REG_STRIDE  0x18
+#define REG_MAX     30
+#define SNAP_PATH   "/tmp/touch_regs.bak"
+
+typedef struct {
+    unsigned       group;
+    unsigned short pno, interval, hres, vres;
+    unsigned char  flag, op;
+    unsigned char  dispatch;   /* entry+0x10: 0 = normal 0x210, 1 = local */
+    unsigned char  removed;
+} reg_ent;
+
+static int as_open(int pid)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/as", pid);
+    return open(path, O_RDONLY);
+}
+
+static int as_read(int fd, unsigned addr, void *buf, int len)
+{
+    unsigned char *p = (unsigned char *)buf;
+    int got = 0;
+    if (lseek(fd, (off_t)addr, SEEK_SET) == (off_t)-1) return -1;
+    while (got < len) {
+        int n = (int)read(fd, p + got, (size_t)(len - got));
+        if (n <= 0) return -1;
+        got += n;
+    }
+    return 0;
+}
+
+/* Read vehicle.exe's listener table.  Returns the entry count, or -1. */
+static int read_regs(int pid, reg_ent *out, int max)
+{
+    unsigned char b[REG_MAX * REG_STRIDE];
+    unsigned char c[4];
+    unsigned cnt;
+    int fd, i, n;
+
+    fd = as_open(pid);
+    if (fd < 0) return -1;
+    if (as_read(fd, REG_COUNT, c, 4) != 0) { close(fd); return -1; }
+    memcpy(&cnt, c, 4);
+    if (cnt > REG_MAX) cnt = REG_MAX;
+    if (cnt > (unsigned)max) cnt = (unsigned)max;
+    n = (int)cnt * REG_STRIDE;
+    if (n && as_read(fd, REG_BASE, b, n) != 0) { close(fd); return -1; }
+    close(fd);
+
+    for (i = 0; i < (int)cnt; i++) {
+        const unsigned char *p = b + i * REG_STRIDE;
+        memcpy(&out[i].group, p, 4);
+        memcpy(&out[i].pno, p + 4, 2);
+        out[i].flag     = p[6];
+        out[i].op       = p[7];
+        memcpy(&out[i].interval, p + 8, 2);
+        memcpy(&out[i].hres, p + 10, 2);
+        memcpy(&out[i].vres, p + 12, 2);
+        out[i].dispatch = p[0x10];
+        out[i].removed  = 0;
+    }
+    return (int)cnt;
+}
+
+static int pid_looks_like_vehicle(int pid)
+{
+    reg_ent e[REG_MAX];
+    int n = read_regs(pid, e, REG_MAX);
+    if (n <= 0) return 0;
+    if (e[0].group != CMD_TOUCH && e[0].group != 0x80000041u &&
+        e[0].group != 0x80000042u) return 0;
+    return e[0].pno != 0;
+}
+
+static int find_vehicle_pid(void)
+{
+    FILE *f;
+    char line[256];
+    int pid = 0;
+
+    f = popen("pidin ar 2>/dev/null", "r");
+    if (f) {
+        while (fgets(line, sizeof(line), f))
+            if (strstr(line, "vehicle.exe")) { pid = atoi(line); break; }
+        pclose(f);
+    }
+    if (pid > 0) return pid;
+
+    {
+        DIR *d = opendir("/proc");
+        struct dirent *de;
+        if (d) {
+            while ((de = readdir(d)) != NULL) {
+                int p = atoi(de->d_name);
+                if (p <= 0) continue;
+                if (pid_looks_like_vehicle(p)) { pid = p; break; }
+            }
+            closedir(d);
+        }
+    }
+    return pid;
+}
+
+static int snap_write(int pid, const reg_ent *e, int n)
+{
+    FILE *f = fopen(SNAP_PATH, "w");
+    int i;
+    if (!f) return -1;
+    fprintf(f, "# touch_overlay listener snapshot, vehicle.exe pid %d\n", pid);
+    fprintf(f, "# idx group      pno  interval hres vres flag op disp\n");
+    for (i = 0; i < n; i++)
+        fprintf(f, "%d %08x %04x %u %u %u %u %u %u\n", i, e[i].group,
+                e[i].pno, e[i].interval, e[i].hres, e[i].vres,
+                e[i].flag, e[i].op, e[i].dispatch);
+    fclose(f);
+    return 0;
+}
+
+static int snap_read(reg_ent *out, int max, int *pid)
+{
+    FILE *f = fopen(SNAP_PATH, "r");
+    char line[256];
+    int n = 0;
+
+    if (!f) return -1;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned idx, g, p, iv, hr, vr, fl, op, dp;
+        if (line[0] == '#') {
+            int p2;
+            if (pid && sscanf(line, "# touch_overlay listener snapshot,"
+                              " vehicle.exe pid %d", &p2) == 1)
+                *pid = p2;
+            continue;
+        }
+        if (sscanf(line, "%u %x %x %u %u %u %u %u %u", &idx, &g, &p, &iv,
+                   &hr, &vr, &fl, &op, &dp) != 9)
+            continue;
+        if (n >= max) break;
+        out[n].group    = g;
+        out[n].pno      = (unsigned short)p;
+        out[n].interval = (unsigned short)iv;
+        out[n].hres     = (unsigned short)hr;
+        out[n].vres     = (unsigned short)vr;
+        out[n].flag     = (unsigned char)fl;
+        out[n].op       = (unsigned char)op;
+        out[n].dispatch = (unsigned char)dp;
+        out[n].removed  = 0;
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+/* Put back every group-0x80000040 entry that is missing from the live
+ * table.  Idempotent: an entry that is already there is skipped, so this
+ * is safe to run twice and safe to run after a crash.
+ *
+ * The dispatch byte decides which API to use.  vehicle.exe has two
+ * registration paths that differ only in that byte:
+ *
+ *   cmd 0x104 -> FUN_001247e4  dispatch 0, keeps interval/hres/vres
+ *   cmd 0x106 -> FUN_00124614  dispatch 1, forces interval/hres/vres 0
+ *
+ * kingdom.exe registers the same pno twice, once each way, so both
+ * variants have to be reproduced or its touch handling changes. */
+static int restore_entries(fn_delivery d, fn_delivery_local dl, int pid,
+                           reg_ent *e, int n, int only_removed)
+{
+    reg_ent cur[REG_MAX];
+    int nc, i, j, ok = 0, skip = 0, bad = 0;
+
+    nc = read_regs(pid, cur, REG_MAX);
+    if (nc < 0) {
+        printf("restore: cannot read listener table\n");
+        return -1;
+    }
+
+    for (i = 0; i < n; i++) {
+        int r, dup = 0;
+        if (e[i].group != CMD_TOUCH) continue;
+        if (only_removed && !e[i].removed) continue;
+        for (j = 0; j < nc; j++)
+            if (cur[j].group == e[i].group && cur[j].pno == e[i].pno &&
+                cur[j].interval == e[i].interval &&
+                cur[j].hres == e[i].hres && cur[j].vres == e[i].vres &&
+                cur[j].dispatch == e[i].dispatch) {
+                dup = 1;
+                break;
+            }
+        if (dup) { skip++; continue; }
+        if (e[i].dispatch) {
+            if (!dl) {
+                bad++;
+                printf("restore: 0x%04x group 0x%08x local, but"
+                       " DeliveryEntry_Local is unavailable\n",
+                       e[i].pno, e[i].group);
+                continue;
+            }
+            r = dl(e[i].pno, e[i].group, 1, e[i].flag);
+        } else {
+            r = d(e[i].pno, e[i].group, 1, e[i].flag, e[i].interval,
+                  e[i].hres, e[i].vres);
+        }
+        if (r == 0) {
+            ok++;
+            printf("restore: 0x%04x group 0x%08x %s iv %u %ux%u -> ok\n",
+                   e[i].pno, e[i].group,
+                   e[i].dispatch ? "local" : "normal",
+                   e[i].interval, e[i].hres, e[i].vres);
+        } else {
+            bad++;
+            printf("restore: 0x%04x group 0x%08x %s -> %d\n",
+                   e[i].pno, e[i].group,
+                   e[i].dispatch ? "local" : "normal", r);
+        }
+    }
+    printf("restore: %d re-registered, %d already present, %d failed\n",
+           ok, skip, bad);
+    return bad ? -1 : 0;
+}
+
+/* Compare two tables as multisets: registration appends, so a restored
+ * entry legitimately moves to a new index.  Only a field that actually
+ * differs counts. */
+static int same_ent(const reg_ent *a, const reg_ent *b)
+{
+    return a->group == b->group && a->pno == b->pno &&
+           a->flag == b->flag && a->op == b->op &&
+           a->interval == b->interval && a->hres == b->hres &&
+           a->vres == b->vres && a->dispatch == b->dispatch;
+}
+
+static int diff_regs(const reg_ent *a, int na, const reg_ent *b, int nb)
+{
+    char used[REG_MAX];
+    int i, j, diffs = 0;
+
+    memset(used, 0, sizeof(used));
+    for (i = 0; i < na; i++) {
+        int found = 0;
+        for (j = 0; j < nb; j++)
+            if (!used[j] && same_ent(&a[i], &b[j])) {
+                used[j] = 1;
+                found = 1;
+                break;
+            }
+        if (!found) {
+            printf("diff: missing 0x%08x/0x%04x f%u o%u iv%u %ux%u d%u\n",
+                   a[i].group, a[i].pno, a[i].flag, a[i].op,
+                   a[i].interval, a[i].hres, a[i].vres, a[i].dispatch);
+            diffs++;
+        }
+    }
+    for (j = 0; j < nb; j++)
+        if (!used[j]) {
+            printf("diff: extra 0x%08x/0x%04x f%u o%u iv%u %ux%u d%u\n",
+                   b[j].group, b[j].pno, b[j].flag, b[j].op,
+                   b[j].interval, b[j].hres, b[j].vres, b[j].dispatch);
+            diffs++;
+        }
+    return diffs;
+}
+
 /* ---- main ----------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -442,6 +742,7 @@ int main(int argc, char **argv)
     fn_reg      reg;
     fn_unreg    unreg;
     fn_delivery delivery;
+    fn_delivery_local delivery_local;
     fn_rcv      rcv;
     fn_regnode  regnode;
 
@@ -451,7 +752,8 @@ int main(int argc, char **argv)
     int n_old = 0;
 
     int secs, rc, r, k, it, i;
-    int removed, registered = 0;
+    int removed;
+    volatile int registered = 0;
     long last_render = 0, now;
     int dirty = 1;
 
@@ -462,15 +764,46 @@ int main(int argc, char **argv)
     int nbuf = 3, cur = 0, screen_ok = 0;
     int zorder;
 
+    int takeover = 0, restore_only = 0, quiet = 0, regtest = 0;
+    unsigned only_pno = 0;
+    int ai[3], nai = 0;
+    int vpid = 0;
+    reg_ent snap[REG_MAX];
+    int nsnap = 0, have_snap = 0;
+    int exit_code = 0;
+
     setvbuf(stdout, NULL, _IOLBF, 0);
 
-    secs = argc > 1 ? atoi(argv[1]) : 120;
+    for (i = 1; i < argc; i++) {
+        if (argv[i][0] == '-') {
+            if (!strcmp(argv[i], "-t") || !strcmp(argv[i], "--takeover"))
+                takeover = 1;
+            else if (!strcmp(argv[i], "-r") || !strcmp(argv[i], "--restore"))
+                restore_only = 1;
+            else if (!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quiet"))
+                quiet = 1;
+            else if (!strcmp(argv[i], "-T") || !strcmp(argv[i], "--regtest"))
+                regtest = 1;
+            else if (!strcmp(argv[i], "--only") && i + 1 < argc)
+                only_pno = (unsigned)strtoul(argv[++i], 0, 0);
+            else {
+                printf("unknown option %s\n", argv[i]);
+                return 1;
+            }
+        } else if (nai < 3) {
+            ai[nai++] = i;
+        }
+    }
+
+    secs = nai > 0 ? atoi(argv[ai[0]]) : 120;
     if (secs < 1)    secs = 1;
     if (secs > 3600) secs = 3600;
-    want = argc > 2 ? (unsigned short)strtoul(argv[2], 0, 0) : DEFAULT_PNO;
-    zorder = argc > 3 ? atoi(argv[3]) : 2000000;
+    want = nai > 1 ? (unsigned short)strtoul(argv[ai[1]], 0, 0) : DEFAULT_PNO;
+    zorder = nai > 2 ? atoi(argv[ai[2]]) : 2000000;
 
-    printf("touch_overlay: %d s, pno 0x%04x, zorder %d\n", secs, want, zorder);
+    printf("touch_overlay: %d s, pno 0x%04x, zorder %d%s%s\n",
+           secs, want, zorder, takeover ? ", takeover" : "",
+           restore_only ? ", restore" : "");
 
     memset(&st, 0, sizeof(st));
     st.sa_handler = on_stop;
@@ -499,12 +832,37 @@ int main(int argc, char **argv)
     reg      = (fn_reg)dlsym(H, "Sw_Manager_registerListener_Touch");
     unreg    = (fn_unreg)dlsym(H, "Sw_Manager_unregisterListener_Touch");
     delivery = (fn_delivery)dlsym(H, "_Z24Sw_Manager_DeliveryEntrytjhhttt");
+    delivery_local =
+        (fn_delivery_local)dlsym(H, "Sw_Manager_DeliveryEntry_Local");
     rcv      = (fn_rcv)dlsym(H, "_sys_RcvMsg");
     regnode  = (fn_regnode)dlsym(H, "ArtMsg_RegisterNode_mm21");
 
     if (!setup || !getpno || !setinfo || !reg || !rcv) {
         printf("missing symbols\n");
         return 2;
+    }
+
+    /* ---- --restore: put back whatever is missing, then leave ---- */
+    if (restore_only) {
+        int n, prc;
+        if (!delivery) {
+            printf("restore: DeliveryEntry unavailable\n");
+            return 2;
+        }
+        vpid = find_vehicle_pid();
+        if (vpid <= 0) {
+            printf("restore: cannot locate vehicle.exe\n");
+            return 3;
+        }
+        n = snap_read(snap, REG_MAX, 0);
+        if (n <= 0) {
+            printf("restore: %s missing or empty\n", SNAP_PATH);
+            return 4;
+        }
+        printf("restore: %s, %d entries, vehicle.exe pid %d\n",
+               SNAP_PATH, n, vpid);
+        prc = restore_entries(delivery, delivery_local, vpid, snap, n, 0);
+        return prc == 0 ? 0 : 5;
     }
 
     if (sigsetjmp(jb, 1)) { printf("fault during bootstrap\n"); return 3; }
@@ -530,7 +888,7 @@ int main(int argc, char **argv)
     old_pnos[n_old++] = 0x0000;
     if (want != 0x7f01 && want != 0x0000) old_pnos[n_old++] = want;
 
-    if (delivery) {
+    if (delivery && !regtest) {
         for (k = 0; k < n_old; k++) {
             unsigned short op = old_pnos[k];
             removed = 0;
@@ -548,8 +906,145 @@ int main(int argc, char **argv)
         }
     }
 
+    /* ---- --regtest: remove the native touch listeners, put them
+     straight back, and diff the table against the snapshot.  This
+     proves the restore path without running the overlay. ---- */
+    if (regtest) {
+        reg_ent mid[REG_MAX], after[REG_MAX];
+        unsigned short done[REG_MAX];
+        int ndone = 0, nm, na2, i2, j2;
+
+        if (!delivery) {
+            printf("regtest: DeliveryEntry unavailable\n");
+            return 6;
+        }
+        vpid = find_vehicle_pid();
+        if (vpid <= 0) {
+            printf("regtest: cannot locate vehicle.exe\n");
+            return 6;
+        }
+        nsnap = read_regs(vpid, snap, REG_MAX);
+        if (nsnap <= 0) {
+            printf("regtest: cannot read listener table of pid %d\n", vpid);
+            return 6;
+        }
+        printf("regtest: vehicle.exe pid %d, %d entries\n", vpid, nsnap);
+        for (i = 0; i < nsnap; i++)
+            printf("  [%2d] group 0x%08x pno 0x%04x f%u o%u iv %u %ux%u"
+                   " d%u\n", i, snap[i].group, snap[i].pno, snap[i].flag,
+                   snap[i].op, snap[i].interval, snap[i].hres,
+                   snap[i].vres, snap[i].dispatch);
+        if (snap_write(vpid, snap, nsnap) != 0)
+            printf("regtest: WARNING cannot write %s\n", SNAP_PATH);
+
+        for (i = 0; i < nsnap; i++) {
+            if (snap[i].group != CMD_TOUCH || snap[i].pno == want) continue;
+            if (only_pno && snap[i].pno != only_pno) continue;
+            for (j2 = 0; j2 < ndone; j2++)
+                if (done[j2] == snap[i].pno) break;
+            if (j2 < ndone) continue;
+            done[ndone++] = snap[i].pno;
+            r = delivery(snap[i].pno, CMD_TOUCH, 2, 1, 0, 0, 0);
+            printf("regtest: unregister 0x%04x -> %d\n", snap[i].pno, r);
+            if (r == 0)
+                for (j2 = 0; j2 < nsnap; j2++)
+                    if (snap[j2].pno == snap[i].pno &&
+                        snap[j2].group == CMD_TOUCH)
+                        snap[j2].removed = 1;
+        }
+
+        nm = read_regs(vpid, mid, REG_MAX);
+        printf("regtest: %d entries after unregister\n", nm);
+        for (i = 0; i < nm; i++)
+            printf("  [%2d] group 0x%08x pno 0x%04x f%u o%u iv %u %ux%u"
+                   " d%u\n", i, mid[i].group, mid[i].pno, mid[i].flag,
+                   mid[i].op, mid[i].interval, mid[i].hres, mid[i].vres,
+                   mid[i].dispatch);
+
+        restore_entries(delivery, delivery_local, vpid, snap, nsnap, 1);
+
+        na2 = read_regs(vpid, after, REG_MAX);
+        printf("regtest: %d entries after restore\n", na2);
+        for (i = 0; i < na2; i++)
+            printf("  [%2d] group 0x%08x pno 0x%04x f%u o%u iv %u %ux%u"
+                   " d%u\n", i, after[i].group, after[i].pno,
+                   after[i].flag, after[i].op, after[i].interval,
+                   after[i].hres, after[i].vres, after[i].dispatch);
+
+        i2 = diff_regs(snap, nsnap, after, na2);
+        printf("regtest: %d field difference(s) vs snapshot\n", i2);
+        return i2 == 0 ? 0 : 7;
+    }
+
+    /* ---- native listener takeover ---- */
+    if (takeover) {
+        reg_ent cur[REG_MAX];
+        unsigned short done[REG_MAX];
+        int ndone = 0, nc;
+
+        if (!delivery) {
+            printf("takeover: DeliveryEntry unavailable; leaving the"
+                   " native listeners alone\n");
+            exit_code = 6;
+            goto cleanup;
+        }
+        vpid = find_vehicle_pid();
+        if (vpid <= 0) {
+            printf("takeover: cannot locate vehicle.exe; aborting\n");
+            exit_code = 6;
+            goto cleanup;
+        }
+        nsnap = read_regs(vpid, snap, REG_MAX);
+        if (nsnap <= 0) {
+            printf("takeover: cannot read listener table of pid %d\n", vpid);
+            exit_code = 6;
+            goto cleanup;
+        }
+        printf("takeover: vehicle.exe pid %d, %d listener entries\n",
+               vpid, nsnap);
+        for (i = 0; i < nsnap; i++)
+            printf("  [%2d] group 0x%08x pno 0x%04x iv %u %ux%u"
+                   " flag %u op %u\n",
+                   i, snap[i].group, snap[i].pno, snap[i].interval,
+                   snap[i].hres, snap[i].vres, snap[i].flag, snap[i].op);
+        if (snap_write(vpid, snap, nsnap) != 0)
+            printf("takeover: WARNING cannot write %s\n", SNAP_PATH);
+        else
+            printf("takeover: snapshot written to %s\n", SNAP_PATH);
+        have_snap = 1;
+
+        for (i = 0; i < nsnap; i++) {
+            int j;
+            if (snap[i].group != CMD_TOUCH || snap[i].pno == want) continue;
+            for (j = 0; j < ndone; j++)
+                if (done[j] == snap[i].pno) break;
+            if (j < ndone) continue;
+            done[ndone++] = snap[i].pno;
+            if (sigsetjmp(jb, 1)) {
+                printf("takeover: fault while unregistering\n");
+                break;
+            }
+            r = delivery(snap[i].pno, CMD_TOUCH, 2, 1, 0, 0, 0);
+            printf("takeover: unregister 0x%04x -> %d\n", snap[i].pno, r);
+            if (r == 0)
+                for (j = 0; j < nsnap; j++)
+                    if (snap[j].pno == snap[i].pno &&
+                        snap[j].group == CMD_TOUCH)
+                        snap[j].removed = 1;
+        }
+
+        nc = read_regs(vpid, cur, REG_MAX);
+        if (nc >= 0) {
+            int left = 0;
+            for (i = 0; i < nc; i++)
+                if (cur[i].group == CMD_TOUCH && cur[i].pno != want) left++;
+            printf("takeover: %d native touch listener(s) left\n", left);
+        }
+        printf("takeover: native UI touch is OFF until this exits\n");
+    }
+
     /* ---- register exactly once ---- */
-    if (sigsetjmp(jb, 1)) { printf("fault during register\n"); return 4; }
+    if (sigsetjmp(jb, 1)) { printf("fault during register\n"); exit_code = 4; goto cleanup; }
     rc = reg(want, 100, 800, 480);
     printf("register(0x%04x, 100, 800, 480) -> %d\n", want, rc);
     if (rc != 0) {
@@ -560,7 +1055,8 @@ int main(int argc, char **argv)
             printf("STOP: -4 = bad arguments\n");
         else
             printf("STOP: unexpected reply 0x%08x\n", (unsigned)rc);
-        return 5;
+        exit_code = 5;
+        goto cleanup;
     }
     registered = 1;
 
@@ -666,13 +1162,15 @@ int main(int argc, char **argv)
                 g_rate_cnt++;
                 dirty = 1;
 
-                printf("[%5ld ms] %-7s X=%3d Y=%3d  pay=%02x%02x%02x%02x"
-                       "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
-                       ms() - g_t0, state_name(g_state), g_x, g_y,
-                       g_pay[0], g_pay[1], g_pay[2], g_pay[3],
-                       g_pay[4], g_pay[5], g_pay[6], g_pay[7],
-                       g_pay[8], g_pay[9], g_pay[10], g_pay[11],
-                       g_pay[12], g_pay[13], g_pay[14], g_pay[15]);
+                if (!quiet)
+                    printf("[%5ld ms] %-7s X=%3d Y=%3d  pay=%02x%02x%02x"
+                           "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
+                           "%02x%02x\n",
+                           ms() - g_t0, state_name(g_state), g_x, g_y,
+                           g_pay[0], g_pay[1], g_pay[2], g_pay[3],
+                           g_pay[4], g_pay[5], g_pay[6], g_pay[7],
+                           g_pay[8], g_pay[9], g_pay[10], g_pay[11],
+                           g_pay[12], g_pay[13], g_pay[14], g_pay[15]);
             }
         }
         if (fault_flag) { printf("fault in receive loop\n"); break; }
@@ -711,6 +1209,7 @@ int main(int argc, char **argv)
     if (stop_flag) printf("signal received; shutting down\n");
     else           printf("timeout reached; shutting down\n");
 
+cleanup:
     if (registered && unreg) {
         if (sigsetjmp(jb, 1)) {
             printf("fault during unregister\n");
@@ -719,6 +1218,9 @@ int main(int argc, char **argv)
             printf("unregistered 0x%04x\n", want);
         }
     }
+
+    if (have_snap && delivery && vpid > 0)
+        restore_entries(delivery, delivery_local, vpid, snap, nsnap, 1);
 
     printf("total 0x210=%d unexpected=%d\n", g_nmsg, g_nbad);
 
@@ -729,5 +1231,5 @@ int main(int argc, char **argv)
     if (win) screen_destroy_window(win);
     if (ctx) screen_destroy_context(ctx);
     printf("done\n");
-    return 0;
+    return exit_code;
 }

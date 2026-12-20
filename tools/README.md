@@ -62,3 +62,87 @@ Install onto persistent storage (`/map/` is the eMMC partition `/dev/sd1t12` and
 ```bash
 tools/uart_exec.py --timeout 30 "/map/b64recv /map/b64recv.new 755 && mv /map/b64recv.new /map/b64recv" < b64recv
 ```
+
+---
+
+## 4. Panel Touch (ACUA `0x210`)
+
+The 13.5CY digitizer is not exposed through QNX Screen.  `vehicle.exe`
+reads it and broadcasts a `0x210` message to every ACUA node that registered
+with `Sw_Manager_registerListener_Touch()`.  These tools subscribe to that
+broadcast.
+
+| Tool | Purpose |
+| :--- | :--- |
+| `acua_gotfix.c/.h` | Repairs `libacua.so`'s PLT after `dlopen()`.  The QNX 6.5 loader leaves every `R_ARM_JUMP_SLOT` pointing at the resolver trampoline, so the first PLT call jumps to 0.  Each slot is resolved with `dlsym()` and written straight into the GOT. |
+| `acua_gotfix_table.c` | Generated slot table (1485 entries).  Regenerate with `scripts/gen-acua-gotfix.py <libacua.so>`. |
+| `acua_touchlisten.c` | Text listener.  Prints every `0x210` with its 16-byte payload and decoded coordinates. |
+| `touch_overlay.c` | Fullscreen on-screen diagnostic.  Draws a crosshair, a fading trail and a status panel over the whole 800x480 panel. |
+| `memread.c` | Read-only `/proc/<pid>/as` reader with hex-pattern scan, for inspecting a live process without ptrace. |
+| `shm_dump.c` | Decodes `/tmp/SHM/TTBL` (ACUA pno to pid map). |
+
+### Bootstrap
+
+`libacua.so` is `dlopen()`ed, so the caller must do four things before any
+ACUA call works:
+
+```c
+dlopen("/fs/sd0/libcpp.so.4", RTLD_NOW | RTLD_GLOBAL);
+H = dlopen("/fs/sd0/libacua.so", RTLD_NOW | RTLD_GLOBAL);
+base = (unsigned)dlsym(H, "_sys_GetPno") - 0x6a584;
+acua_gotfix_apply(H, base);
+
+_sys_SetupMM21API();
+_sys_SetThreadInfo(pno, getpid(), pthread_self(), 0);
+ArtMsg_RegisterNode_mm21(pno, getpid(), pthread_self());
+```
+
+`ArtMsg_RegisterNode_mm21()` is the step that is easy to miss: the
+Sw_Manager listener table and the ArtMsg node table are separate, and
+without a node every `_sys_SndMsg`/`_sys_RcvMsg` returns `-3`.
+
+Registration and receive must happen on the **same thread**, because
+`_sys_GetPno()` caches the pno in a pthread-specific key.
+
+### Payload
+
+```
+pay[0]      = 0x10        record length
+pay[4]      = state       1 = move, 2 = press, 4 = release
+pay[5]      = flags       always 0 so far
+pay[8..9]   = X           little endian, already scaled to 0..799
+pay[10..11] = Y           little endian, already scaled to 0..479
+pay[14..15] = 0x01df      constant
+```
+
+### Build
+
+```bash
+source env.sh
+cd Android-Auto-on-Entune-13.5CY
+ntoarmv7-gcc -O2 -include stddef.h -I src/aa-app/include -I tools \
+    tools/touch_overlay.c tools/acua_gotfix.c tools/acua_gotfix_table.c \
+    -o ../build/tools/touch_overlay -L../build/sysroot/lib -lscreen -lsocket
+```
+
+`-L../build/sysroot/lib` supplies the `libscreen.so` link stub; the target
+resolves it against `/usr/lib/libscreen.so.1` at run time.
+
+### Run
+
+```bash
+./touch_overlay 120 0x7f02        # 2 minutes, default node
+./acua_touchlisten 60 0x7f02      # text only
+```
+
+Both unregister cleanly on timeout, `SIGINT` or `SIGTERM`.  A `-5` from
+`Sw_Manager_registerListener_Touch()` means `vehicle.exe`'s 30-entry table
+is full; the tools report it and stop rather than looping.
+
+### Note on input pass-through
+
+The `0x210` broadcast is a **fan-out**: `vehicle.exe` sends an identical copy
+to every registered node, and no subscriber can consume or suppress a
+message for the others.  A diagnostic listener therefore does not stop the
+stock UI from reacting to the same touch.  Blocking the native UI would
+require removing its registration, not adding one of our own.

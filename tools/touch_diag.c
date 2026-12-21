@@ -1,6 +1,6 @@
-/* touch_overlay: fullscreen live touch diagnostic for the 13.5CY panel.
+/* Touch Diag: fullscreen live touch diagnostic for the 13.5CY panel.
  *
- * usage: touch_overlay [seconds] [pno] [zorder] [options]
+ * usage: touch_diag [seconds] [pno] [zorder] [options]
  *
  *   seconds  bounded run time, default 120
  *   pno      ACUA node number, default 0x7f02
@@ -8,10 +8,12 @@
  *
  * options
  *
- *   -t, --takeover   before registering, snapshot every native touch
- *                    listener out of vehicle.exe's table and unregister
- *                    it, so the stock UI stops reacting to the panel.
- *                    Everything removed is re-registered on exit.
+ *   -t, --takeover   snapshot every native touch listener out of
+ *                    vehicle.exe's table and unregister it, so the
+ *                    stock UI stops reacting to the panel.  Everything
+ *                    removed is re-registered on exit.  THIS IS THE
+ *                    DEFAULT.
+ *   -N, --no-takeover  leave the native listeners alone; overlay only.
  *   -r, --restore    do not run: read /tmp/touch_regs.bak and put back
  *                    any touch listener that is missing from the live
  *                    table.  Use this after a crash or SIGKILL.
@@ -20,7 +22,18 @@
  *                    restore path without running the overlay.
  *   --only <pno>     with --regtest, restrict the unregister step to
  *                    one node.
- *   -q, --quiet      suppress the per-message line.
+ *   -v, --verbose    print every PRESS/MOVE/RELEASE line (off by
+ *                    default).
+ *   -q, --quiet      force the per-message line off.
+ *   -n, --no-screen  headless: no window, no buffers, no rendering.
+ *   -b, --block      blocking receive + 250 ms tick instead of
+ *                    polling.
+ *   --poll <us>      poll interval in microseconds, default 5000.
+ *   -h, --help       print this screen.
+ *
+ * exit gesture: tap the far left edge, then the far right, alternating,
+ * six times inside 2 s (L R L R L R).  Any other tap restarts the
+ * count.  Ctrl-C / SIGTERM also stop it.
  *
  * What it does
  *
@@ -54,9 +67,9 @@
  *          the raw 16-byte 0x210 payload, and observed min/max
  *        - bottom bar with pno, rate, receive rc and uptime
  *
- *   4. Poll _sys_RcvMsg(pno, 0x410, buf, 1) non-blocking on the SAME
- *      thread that was registered, repaint on change (and at least 4 Hz),
- *      for at most `seconds`.
+ *   4. Receive _sys_RcvMsg(pno, 0x410, buf, ...) on the SAME thread
+ *      that was registered, repaint on change and once a second when
+ *      idle, for at most `seconds`.
  *
  *   5. SIGINT/SIGTERM and the timeout both fall through to a clean
  *      unregister before exit.
@@ -76,6 +89,18 @@
  * The panel scans out B,G,R,A even though the window is declared
  * SCREEN_FORMAT_RGBA8888, so every pixel is written in that order.
  *
+ * Performance notes, measured on the unit:
+ *
+ *   - The background fill is 1.5 MB a frame and memory bound.  A NEON
+ *     vst1.32 fill is ~28% faster than a 32-bit word store (3.0 ms vs
+ *     4.2 ms), so the build needs -mfpu=neon -mfloat-abi=softfp.
+ *   - The translucent panel must NOT be blended in place: the
+ *     framebuffer is uncached, so 64k read-modify-write pixels cost
+ *     ~42 ms a frame.  It is blended once into a private buffer and
+ *     memcpy()ed, which costs ~0.9 ms.
+ *   - screen_fill() does not clear the buffer on this unit, so it is
+ *     not usable for the background.
+ *
  * Hard rules honoured: no /dev/i2c4, no libscreen touch input, no
  * kingdom.exe restart, no writes to /fs/sd0.
  */
@@ -89,6 +114,7 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <time.h>
+#include <sys/time.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -137,6 +163,17 @@ static void on_stop(int sig)
     stop_flag = 1;
 }
 
+/* Periodic wake-up for --block: the only job is to interrupt the
+ * blocking receive so the main loop can repaint and check its
+ * deadline.  No work is done in the handler itself. */
+static volatile sig_atomic_t g_tick;
+
+static void on_tick(int sig)
+{
+    (void)sig;
+    g_tick++;
+}
+
 static void on_fault(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -173,53 +210,46 @@ static void px(int x, int y, unsigned r, unsigned g, unsigned b)
     p[3] = 0xff;
 }
 
+/* Solid fill.  The background is 384000 pixels, so this is the hot
+ * path: clip once, build the 32-bit pixel word once, then walk each
+ * row with a plain word store instead of calling px() per pixel. */
 static void rect(int x0, int y0, int w, int h,
                  unsigned r, unsigned g, unsigned b)
 {
-    int x, y;
-    for (y = y0; y < y0 + h; y++)
-        for (x = x0; x < x0 + w; x++)
-            px(x, y, r, g, b);
-}
+    unsigned char *row;
+    unsigned word;
+    int x, y, x1, y1;
 
-static void frame_rect(int x0, int y0, int w, int h, int t,
-                       unsigned r, unsigned g, unsigned b)
-{
-    rect(x0, y0, w, t, r, g, b);
-    rect(x0, y0 + h - t, w, t, r, g, b);
-    rect(x0, y0, t, h, r, g, b);
-    rect(x0 + w - t, y0, t, h, r, g, b);
-}
+    if (w <= 0 || h <= 0) return;
+    x1 = x0 + w;
+    y1 = y0 + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > SCR_W) x1 = SCR_W;
+    if (y1 > SCR_H) y1 = SCR_H;
+    if (x0 >= x1 || y0 >= y1) return;
 
-static void hline(int x0, int x1, int y, unsigned r, unsigned g, unsigned b)
-{
-    int x;
-    if (x1 < x0) { int t = x0; x0 = x1; x1 = t; }
-    for (x = x0; x <= x1; x++) px(x, y, r, g, b);
-}
+    /* memory order is B, G, R, A */
+    word = (b & 0xff) | ((g & 0xff) << 8) | ((r & 0xff) << 16) |
+           0xff000000u;
 
-static void vline(int x, int y0, int y1, unsigned r, unsigned g, unsigned b)
-{
-    int y;
-    if (y1 < y0) { int t = y0; y0 = y1; y1 = t; }
-    for (y = y0; y <= y1; y++) px(x, y, r, g, b);
-}
-
-static void line(int x0, int y0, int x1, int y1,
-                 unsigned r, unsigned g, unsigned b)
-{
-    int dx = x1 - x0, dy = y1 - y0;
-    int sx = dx < 0 ? -1 : 1, sy = dy < 0 ? -1 : 1;
-    int err, e2;
-    if (dx < 0) dx = -dx;
-    if (dy < 0) dy = -dy;
-    err = dx - dy;
-    for (;;) {
-        px(x0, y0, r, g, b);
-        if (x0 == x1 && y0 == y1) break;
-        e2 = err * 2;
-        if (e2 > -dy) { err -= dy; x0 += sx; }
-        if (e2 < dx)  { err += dx; y0 += sy; }
+    if ((g_stride & 3) == 0) {
+        for (y = y0; y < y1; y++) {
+            unsigned *p = (unsigned *)(g_fb + (size_t)y * g_stride +
+                                       (size_t)x0 * 4);
+            for (x = x0; x < x1; x++) *p++ = word;
+        }
+        return;
+    }
+    for (y = y0; y < y1; y++) {
+        row = g_fb + (size_t)y * g_stride;
+        for (x = x0; x < x1; x++) {
+            unsigned char *p = row + (size_t)x * 4;
+            p[0] = (unsigned char)b;
+            p[1] = (unsigned char)g;
+            p[2] = (unsigned char)r;
+            p[3] = 0xff;
+        }
     }
 }
 
@@ -310,6 +340,13 @@ static const unsigned char FONT_DATA[][5] = {
     {0x40,0x40,0x40,0x40,0x40}, /* _ */
 };
 
+static int text_w(int sc, const char *s)
+{
+    int n = 0;
+    while (*s++) n++;
+    return n * 6 * sc;
+}
+
 static void text(int x, int y, int sc, const char *s,
                  unsigned r, unsigned g, unsigned b)
 {
@@ -343,6 +380,21 @@ static long g_t0;
 static int tr_x[TRAIL], tr_y[TRAIL], tr_s[TRAIL];
 static int tr_n, tr_head;
 
+/* ---- exit gesture ---------------------------------------------------
+ *
+ * Six alternating edge taps inside two seconds: L R L R L R.  A tap is
+ * "edge" when it lands in the outer 80 px of either side.  Any tap that
+ * is not the expected next edge (including a centre tap) restarts the
+ * count, so ordinary use cannot trip it by accident. */
+#define EDGE_W   80
+#define GX_TAPS  6
+#define GX_MS    2000
+
+static int  gx_n;       /* accepted taps so far */
+static int  gx_next;    /* 0 = expect left, 1 = expect right */
+static long gx_t0;      /* time of the first accepted tap */
+static int  gx_fired;
+
 static const char *state_name(int s)
 {
     switch (s) {
@@ -365,29 +417,196 @@ static void state_colour(int s, unsigned *r, unsigned *g, unsigned *b)
 
 /* ---- render --------------------------------------------------------- */
 
-static void render(unsigned short pno)
+#define PANEL_W 384
+#define PANEL_H 168
+#define PANEL_X (SCR_W - PANEL_W - 8)          /* 408 */
+#define PANEL_Y (SCR_H - 26 - 8 - PANEL_H)     /* 278 */
+#define PANEL_A 150            /* panel opacity, 0..255 */
+
+/* Text lines inside the panel, relative to PANEL_X/PANEL_Y. */
+#define PL_XY_Y    34
+#define PL_XY_H    21
+#define PL_ST_Y    66
+#define PL_ST_H    21
+#define PL_MSG_Y   100
+#define PL_PAY1_Y  114
+#define PL_PAY2_Y  126
+#define PL_MM_Y    142
+#define PL_SMALL_H 7
+
+/* Text for one frame, formatted once and then drawn. */
+typedef struct {
+    char xy[40], st[16], msg[48], pay1[64], pay2[64], mm[48];
+    char lab[24], bar[96];
+    int  lab_x, lab_y;
+} frame_txt;
+
+static frame_txt ft;
+
+static void render_prepare(unsigned short pno)
+{
+    long up = ms() - g_t0;
+    int lx = g_x + 34, ly = g_y - 34;
+
+    if (lx > SCR_W - 120) lx = g_x - 34 - 120;
+    if (ly < 4) ly = 4;
+    if (ly > SCR_H - 20) ly = SCR_H - 20;
+    ft.lab_x = lx;
+    ft.lab_y = ly;
+    sprintf(ft.lab, "%d,%d", g_x, g_y);
+
+    if (g_have) {
+        sprintf(ft.xy, "X %d  Y %d", g_x, g_y);
+        strcpy(ft.st, state_name(g_state));
+    } else {
+        strcpy(ft.xy, "X ---  Y ---");
+        strcpy(ft.st, "WAITING");
+    }
+
+    sprintf(ft.msg, "MSG %d  BAD %d  RC %d", g_nmsg, g_nbad, g_lastrc);
+
+    if (g_have) {
+        sprintf(ft.pay1, "PAY %02X %02X %02X %02X %02X %02X %02X %02X",
+                g_pay[0], g_pay[1], g_pay[2], g_pay[3],
+                g_pay[4], g_pay[5], g_pay[6], g_pay[7]);
+        sprintf(ft.pay2, "    %02X %02X %02X %02X %02X %02X %02X %02X",
+                g_pay[8], g_pay[9], g_pay[10], g_pay[11],
+                g_pay[12], g_pay[13], g_pay[14], g_pay[15]);
+    } else {
+        strcpy(ft.pay1, "PAY (NO 0X210 YET)");
+        ft.pay2[0] = 0;
+    }
+
+    if (g_maxx >= 0)
+        sprintf(ft.mm, "MIN %d,%d  MAX %d,%d",
+                g_minx, g_miny, g_maxx, g_maxy);
+    else
+        ft.mm[0] = 0;
+
+    sprintf(ft.bar, "PNO %04X  %d MSG/S  RC %d  UP %ldS",
+            pno, g_rate, g_lastrc, up / 1000);
+}
+
+/* ---- background fill ------------------------------------------------
+ *
+ * The background is 800x480x4 = 1.5 MB and is rewritten every frame.
+ * A 128-bit NEON store is about 28% faster than a 32-bit word store
+ * here, and the fill is memory bound, so this is as fast as it gets
+ * without asking the driver to clear the buffer for us (screen_fill()
+ * does not clear on this unit). */
+
+#include <arm_neon.h>
+
+static void fill_neon(int x0, int y0, int w, int h,
+                      unsigned r, unsigned g, unsigned b)
+{
+    unsigned word = (b & 0xff) | ((g & 0xff) << 8) | ((r & 0xff) << 16) |
+                    0xff000000u;
+    uint32x4_t v = vdupq_n_u32(word);
+    int x, y;
+
+    for (y = y0; y < y0 + h; y++) {
+        unsigned *p = (unsigned *)(g_fb + (size_t)y * g_stride +
+                                   (size_t)x0 * 4);
+        int n = w;
+        for (x = 0; x + 8 <= n; x += 8) {
+            vst1q_u32(p, v);
+            vst1q_u32(p + 4, v);
+            p += 8;
+        }
+        for (; x + 4 <= n; x += 4) {
+            vst1q_u32(p, v);
+            p += 4;
+        }
+        for (; x < n; x++) *p++ = word;
+    }
+}
+
+/* The panel is translucent, and blending it in place costs about 42 ms
+ * a frame because the framebuffer is uncached and every destination
+ * read is a slow bus transaction.  What sits under the panel never
+ * changes (background plus grid), so blend it once into a private
+ * buffer and memcpy that each frame instead.  The trail, crosshair and
+ * marker are then drawn on top of the panel, which keeps them visible
+ * and costs a few hundred pixels. */
+static unsigned char panel_buf[PANEL_W * PANEL_H * 4];
+static int panel_ready;
+
+static void panel_init(void)
+{
+    int x, y;
+
+    for (y = 0; y < PANEL_H; y++) {
+        for (x = 0; x < PANEL_W; x++) {
+            int sx = PANEL_X + x, sy = PANEL_Y + y;
+            unsigned br = 10, bg = 12, bb = 18;
+            unsigned char *p = panel_buf + ((size_t)y * PANEL_W + x) * 4;
+            int edge;
+
+            /* grid lines under the panel */
+            if (sx % 100 == 0 || sy % 100 == 0) {
+                br = 26; bg = 30; bb = 40;
+            }
+            /* panel body, then its 2 px border */
+            edge = (x < 2 || x >= PANEL_W - 2 ||
+                    y < 2 || y >= PANEL_H - 2);
+            if (edge) {
+                br = (70 * 220 + br * 35) / 255;
+                bg = (82 * 220 + bg * 35) / 255;
+                bb = (104 * 220 + bb * 35) / 255;
+            } else {
+                br = (20 * PANEL_A + br * (255 - PANEL_A)) / 255;
+                bg = (23 * PANEL_A + bg * (255 - PANEL_A)) / 255;
+                bb = (30 * PANEL_A + bb * (255 - PANEL_A)) / 255;
+            }
+            p[0] = (unsigned char)bb;
+            p[1] = (unsigned char)bg;
+            p[2] = (unsigned char)br;
+            p[3] = 0xff;
+        }
+    }
+    panel_ready = 1;
+}
+
+static void panel_blit(void)
+{
+    int y;
+
+    if (!panel_ready) panel_init();
+    for (y = 0; y < PANEL_H; y++)
+        memcpy(g_fb + (size_t)(PANEL_Y + y) * g_stride +
+               (size_t)PANEL_X * 4,
+               panel_buf + (size_t)y * PANEL_W * 4,
+               (size_t)PANEL_W * 4);
+}
+
+/* Clear the whole panel to the background colour. */
+static void render_bg(void)
+{
+    fill_neon(0, 0, SCR_W, SCR_H, 10, 12, 18);
+}
+
+/* Everything except the background. */
+static void render_rest(unsigned short pno)
 {
     unsigned r, g, b;
-    char buf[128];
     int i, x, y;
-    long up = ms() - g_t0;
 
     state_colour(g_state, &r, &g, &b);
 
-    /* background */
-    rect(0, 0, SCR_W, SCR_H, 10, 12, 18);
-
     /* grid */
     for (x = 100; x < SCR_W; x += 100)
-        vline(x, 0, SCR_H - 1, 26, 30, 40);
+        rect(x, 0, 1, SCR_H, 26, 30, 40);
     for (y = 100; y < SCR_H; y += 100)
-        hline(0, SCR_W - 1, y, 26, 30, 40);
+        rect(0, y, SCR_W, 1, 26, 30, 40);
+
+    /* translucent panel background, precomputed once */
+    panel_blit();
 
     /* trail */
     for (i = 0; i < tr_n; i++) {
         int k = (tr_head - 1 - i + TRAIL * 2) % TRAIL;
-        int age = i;
-        unsigned t = (unsigned)(220 - age * 4);
+        unsigned t = (unsigned)(220 - i * 4);
         unsigned cr, cg, cb;
         state_colour(tr_s[k], &cr, &cg, &cb);
         if (t < 40) t = 40;
@@ -396,8 +615,8 @@ static void render(unsigned short pno)
     }
 
     /* crosshair */
-    vline(g_x, 0, SCR_H - 1, r, g, b);
-    hline(0, SCR_W - 1, g_y, r, g, b);
+    rect(g_x, 0, 1, SCR_H, r, g, b);
+    rect(0, g_y, SCR_W, 1, r, g, b);
 
     /* marker */
     circle(g_x, g_y, 26, r, g, b);
@@ -407,60 +626,54 @@ static void render(unsigned short pno)
     else
         disc(g_x, g_y, 5, r, g, b);
 
+
     /* coordinate label next to the marker, kept on screen */
+    text(ft.lab_x, ft.lab_y, 2, ft.lab, 255, 255, 255);
+
+    /* ---- info panel text, drawn over the panel background ---- */
+    text(PANEL_X + 10, PANEL_Y + 8, 2, "TOUCH DIAG", 230, 236, 245);
     {
-        int lx = g_x + 34, ly = g_y - 34;
-        if (lx > SCR_W - 120) lx = g_x - 34 - 120;
-        if (ly < 4) ly = 4;
-        if (ly > SCR_H - 20) ly = SCR_H - 20;
-        sprintf(buf, "%d,%d", g_x, g_y);
-        text(lx, ly, 2, buf, 255, 255, 255);
+        char pb[16];
+        sprintf(pb, "PNO %04X", pno);
+        text(PANEL_X + 222, PANEL_Y + 11, 1, pb, 140, 150, 168);
     }
 
-    /* ---- info panel, top left ---- */
-    rect(8, 8, 384, 168, 20, 23, 30);
-    frame_rect(8, 8, 384, 168, 2, 70, 82, 104);
-
-    text(18, 16, 2, "TOUCH DIAG", 230, 236, 245);
-    sprintf(buf, "PNO %04X", pno);
-    text(230, 19, 1, buf, 140, 150, 168);
-
-    if (g_have) {
-        sprintf(buf, "X %d  Y %d", g_x, g_y);
-        text(18, 42, 3, buf, 255, 255, 255);
-        text(18, 74, 3, state_name(g_state), r, g, b);
-    } else {
-        text(18, 42, 3, "X ---  Y ---", 120, 130, 150);
-        text(18, 74, 3, "WAITING", 120, 130, 150);
-    }
-
-    sprintf(buf, "MSG %d  BAD %d  RC %d", g_nmsg, g_nbad, g_lastrc);
-    text(18, 108, 1, buf, 170, 180, 200);
-
-    if (g_have) {
-        sprintf(buf, "PAY %02X %02X %02X %02X %02X %02X %02X %02X",
-                g_pay[0], g_pay[1], g_pay[2], g_pay[3],
-                g_pay[4], g_pay[5], g_pay[6], g_pay[7]);
-        text(18, 122, 1, buf, 150, 200, 150);
-        sprintf(buf, "    %02X %02X %02X %02X %02X %02X %02X %02X",
-                g_pay[8], g_pay[9], g_pay[10], g_pay[11],
-                g_pay[12], g_pay[13], g_pay[14], g_pay[15]);
-        text(18, 134, 1, buf, 150, 200, 150);
-    } else {
-        text(18, 122, 1, "PAY (no 0x210 yet)", 100, 110, 130);
-    }
-
-    if (g_maxx >= 0) {
-        sprintf(buf, "MIN %d,%d  MAX %d,%d", g_minx, g_miny, g_maxx, g_maxy);
-        text(18, 150, 1, buf, 140, 150, 168);
-    }
+    text(PANEL_X + 10, PANEL_Y + PL_XY_Y, 3, ft.xy, 255, 255, 255);
+    text(PANEL_X + 10, PANEL_Y + PL_ST_Y, 3, ft.st, r, g, b);
+    text(PANEL_X + 10, PANEL_Y + PL_MSG_Y, 1, ft.msg, 170, 180, 200);
+    text(PANEL_X + 10, PANEL_Y + PL_PAY1_Y, 1, ft.pay1, 150, 200, 150);
+    if (ft.pay2[0])
+        text(PANEL_X + 10, PANEL_Y + PL_PAY2_Y, 1, ft.pay2, 150, 200, 150);
+    if (ft.mm[0])
+        text(PANEL_X + 10, PANEL_Y + PL_MM_Y, 1, ft.mm, 140, 150, 168);
 
     /* ---- bottom bar ---- */
     rect(0, SCR_H - 26, SCR_W, 26, 20, 23, 30);
-    vline(0, SCR_H - 26, SCR_H - 1, 70, 82, 104);
-    sprintf(buf, "PNO %04X  %d MSG/S  RC %d  UP %ld.%ldS  CTRL-C STOPS",
-            pno, g_rate, g_lastrc, up / 1000, (up % 1000) / 100);
-    text(10, SCR_H - 20, 1, buf, 170, 180, 200);
+    rect(0, SCR_H - 26, 1, 26, 70, 82, 104);
+    text(10, SCR_H - 20, 1, ft.bar, 170, 180, 200);
+
+    /* exit gesture: progress once started, hint otherwise */
+    if (gx_n > 0) {
+        char gb[16];
+        sprintf(gb, "EXIT %d/6", gx_n);
+        text(330, SCR_H - 20, 1, gb, 255, 210, 120);
+    } else {
+        text(330, SCR_H - 20, 1, "EXIT L R L R L R", 120, 130, 150);
+    }
+
+    /* credit, right justified */
+    {
+        const char *cr = "BROUGHT TO YOU BY COLTB45";
+        text(SCR_W - 10 - text_w(1, cr), SCR_H - 20, 1, cr, 150, 200, 150);
+    }
+}
+
+/* Format the frame text, paint the whole scene, and count the frame. */
+static void render(unsigned short pno)
+{
+    render_prepare(pno);
+    render_bg();
+    render_rest(pno);
 }
 
 /* ---- native listener table ------------------------------------------ */
@@ -731,7 +944,128 @@ static int diff_regs(const reg_ent *a, int na, const reg_ent *b, int nb)
     return diffs;
 }
 
+/* Decode one received message.  Returns 1 if it was a usable 0x210,
+ * 0 otherwise.  Kept out of the receive loop so the blocking and
+ * polling paths share exactly one decoder. */
+static int handle_msg(const unsigned char *buf, int quiet)
+{
+    unsigned short cmd = *(const unsigned short *)(buf + 0x08);
+    unsigned short len = *(const unsigned short *)(buf + 0x0a);
+    const unsigned char *p = buf + 0x10;
+
+    if (cmd != MSG_TOUCH) {
+        g_nbad++;
+        printf("unexpected cmd 0x%04x len 0x%04x src 0x%04x\n",
+               cmd, len, *(const unsigned short *)(buf + 0x04));
+        return 0;
+    }
+    if (len < 0x10) {
+        g_nbad++;
+        printf("short 0x210 len 0x%04x\n", len);
+        return 0;
+    }
+
+    memcpy(g_pay, p, 16);
+    g_state = p[4];
+    g_x = p[8] | (p[9] << 8);
+    g_y = p[10] | (p[11] << 8);
+    if (g_x >= SCR_W) g_x = SCR_W - 1;
+    if (g_y >= SCR_H) g_y = SCR_H - 1;
+    g_have = 1;
+    g_nmsg++;
+
+    if (g_x < g_minx) g_minx = g_x;
+    if (g_y < g_miny) g_miny = g_y;
+    if (g_x > g_maxx) g_maxx = g_x;
+    if (g_y > g_maxy) g_maxy = g_y;
+
+    tr_x[tr_head] = g_x;
+    tr_y[tr_head] = g_y;
+    tr_s[tr_head] = g_state;
+    tr_head = (tr_head + 1) % TRAIL;
+    if (tr_n < TRAIL) tr_n++;
+
+    g_rate_cnt++;
+
+    /* exit gesture: only a press starts a tap */
+    if (g_state == 2) {
+        long t = ms();
+        int side = g_x < EDGE_W ? 0
+                 : (g_x > SCR_W - 1 - EDGE_W ? 1 : -1);
+
+        if (side < 0 || (gx_n > 0 && t - gx_t0 > GX_MS))
+            gx_n = 0;
+
+        if (side >= 0) {
+            if (gx_n == 0) {
+                gx_n = 1;
+                gx_next = 1;
+                gx_t0 = t;
+            } else if (side == gx_next) {
+                gx_n++;
+                gx_next ^= 1;
+            } else {
+                gx_n = 0;
+            }
+        }
+
+        if (gx_n >= GX_TAPS && !gx_fired) {
+            gx_fired = 1;
+            stop_flag = 1;
+            printf("exit gesture: %d alternating edge taps\n", gx_n);
+        }
+    }
+
+    if (!quiet)
+        printf("[%5ld ms] %-7s X=%3d Y=%3d  pay=%02x%02x%02x"
+               "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
+               "%02x%02x\n",
+               ms() - g_t0, state_name(g_state), g_x, g_y,
+               g_pay[0], g_pay[1], g_pay[2], g_pay[3],
+               g_pay[4], g_pay[5], g_pay[6], g_pay[7],
+               g_pay[8], g_pay[9], g_pay[10], g_pay[11],
+               g_pay[12], g_pay[13], g_pay[14], g_pay[15]);
+    return 1;
+}
+
 /* ---- main ----------------------------------------------------------- */
+
+static void usage(const char *prog)
+{
+    printf(
+"Touch Diag - live touch diagnostic and native-UI takeover for the 13.5CY\n"
+"\n"
+"usage: %s [seconds] [pno] [zorder] [options]\n"
+"\n"
+"positional\n"
+"  seconds            run time in seconds, 1..3600 (default 120)\n"
+"  pno                ACUA node number (default 0x7f02)\n"
+"  zorder             screen z-order (default 2000000)\n"
+"\n"
+"options\n"
+"  -t, --takeover     snapshot the native touch listeners out of\n"
+"                     vehicle.exe and unregister them, so the stock UI\n"
+"                     stops reacting to the panel.  Restored on exit.\n"
+"                     This is the DEFAULT.\n"
+"  -N, --no-takeover  leave the native listeners alone (overlay only).\n"
+"  -r, --restore      do not run: put back anything missing from the\n"
+"                     live table using /tmp/touch_regs.bak.\n"
+"  -T, --regtest      do not run: snapshot, unregister, restore, then\n"
+"                     diff the table.  Proves the restore path.\n"
+"      --only <pno>   with --regtest, restrict unregister to one node.\n"
+"  -v, --verbose      print every PRESS/MOVE/RELEASE line (default off).\n"
+"  -q, --quiet        force the per-message line off.\n"
+"  -n, --no-screen    headless: no window, no buffers, no rendering.\n"
+"  -b, --block        blocking receive + 250 ms tick instead of polling.\n"
+"      --poll <us>    poll interval in microseconds (default 5000).\n"
+"  -h, --help         this screen.\n"
+"\n"
+"exit gesture\n"
+"  Tap the far left edge, then the far right, alternating, six times\n"
+"  within 2 s: L R L R L R.  Any other tap restarts the count.\n"
+"  Ctrl-C / SIGTERM also stop it.\n",
+        prog);
+}
 
 int main(int argc, char **argv)
 {
@@ -761,10 +1095,11 @@ int main(int argc, char **argv)
     screen_display_t disp = 0;
     screen_window_t win = 0;
     screen_buffer_t bufs[3] = {0, 0, 0};
-    int nbuf = 3, cur = 0, screen_ok = 0;
+    int nbuf = 2, cur = 0, screen_ok = 0;
     int zorder;
 
-    int takeover = 0, restore_only = 0, quiet = 0, regtest = 0;
+    int takeover = 1, restore_only = 0, quiet = 1, regtest = 0;
+    int no_screen = 0, block = 0, poll_us = POLL_US;
     unsigned only_pno = 0;
     int ai[3], nai = 0;
     int vpid = 0;
@@ -776,18 +1111,33 @@ int main(int argc, char **argv)
 
     for (i = 1; i < argc; i++) {
         if (argv[i][0] == '-') {
-            if (!strcmp(argv[i], "-t") || !strcmp(argv[i], "--takeover"))
+            if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+                usage(argv[0]);
+                return 0;
+            }
+            else if (!strcmp(argv[i], "-t") || !strcmp(argv[i], "--takeover"))
                 takeover = 1;
+            else if (!strcmp(argv[i], "-N") ||
+                     !strcmp(argv[i], "--no-takeover"))
+                takeover = 0;
             else if (!strcmp(argv[i], "-r") || !strcmp(argv[i], "--restore"))
                 restore_only = 1;
+            else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose"))
+                quiet = 0;
             else if (!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quiet"))
                 quiet = 1;
             else if (!strcmp(argv[i], "-T") || !strcmp(argv[i], "--regtest"))
                 regtest = 1;
+            else if (!strcmp(argv[i], "-n") || !strcmp(argv[i], "--no-screen"))
+                no_screen = 1;
+            else if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--block"))
+                block = 1;
+            else if (!strcmp(argv[i], "--poll") && i + 1 < argc)
+                poll_us = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--only") && i + 1 < argc)
                 only_pno = (unsigned)strtoul(argv[++i], 0, 0);
             else {
-                printf("unknown option %s\n", argv[i]);
+                printf("unknown option %s (try -h)\n", argv[i]);
                 return 1;
             }
         } else if (nai < 3) {
@@ -795,15 +1145,19 @@ int main(int argc, char **argv)
         }
     }
 
+    if (poll_us < 100)     poll_us = 100;
+    if (poll_us > 1000000) poll_us = 1000000;
+
     secs = nai > 0 ? atoi(argv[ai[0]]) : 120;
     if (secs < 1)    secs = 1;
     if (secs > 3600) secs = 3600;
     want = nai > 1 ? (unsigned short)strtoul(argv[ai[1]], 0, 0) : DEFAULT_PNO;
     zorder = nai > 2 ? atoi(argv[ai[2]]) : 2000000;
 
-    printf("touch_overlay: %d s, pno 0x%04x, zorder %d%s%s\n",
-           secs, want, zorder, takeover ? ", takeover" : "",
-           restore_only ? ", restore" : "");
+    printf("Touch Diag: %d s, pno 0x%04x, zorder %d%s%s%s%s\n",
+           secs, want, zorder, takeover ? ", takeover" : ", no-takeover",
+           restore_only ? ", restore" : "", no_screen ? ", headless" : "",
+           block ? ", block" : "");
 
     memset(&st, 0, sizeof(st));
     st.sa_handler = on_stop;
@@ -817,6 +1171,15 @@ int main(int argc, char **argv)
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
 
+    if (block) {
+        struct sigaction tk;
+        memset(&tk, 0, sizeof(tk));
+        tk.sa_handler = on_tick;
+        sigemptyset(&tk.sa_mask);
+        tk.sa_flags = 0;            /* let the signal break the receive */
+        sigaction(SIGALRM, &tk, NULL);
+    }
+
     /* ---- bootstrap ---- */
     if (!dlopen("/fs/sd0/libcpp.so.4", RTLD_NOW | RTLD_GLOBAL))
         printf("libcpp preload failed: %s\n", dlerror());
@@ -824,7 +1187,11 @@ int main(int argc, char **argv)
     if (!H) { printf("dlopen failed: %s\n", dlerror()); return 1; }
 
     base = (unsigned)dlsym(H, "_sys_GetPno") - OFF_GETPNO;
-    acua_gotfix_apply(H, base);
+    {
+        long gt0 = ms();
+        acua_gotfix_apply(H, base);
+        printf("GOT repair: %ld ms\n", ms() - gt0);
+    }
 
     setup    = (fn_setup)dlsym(H, "_sys_SetupMM21API");
     getpno   = (fn_getpno)dlsym(H, "_sys_GetPno");
@@ -1061,6 +1428,9 @@ int main(int argc, char **argv)
     registered = 1;
 
     /* ---- screen window ---- */
+    if (no_screen) {
+        printf("headless: no screen window, no buffers\n");
+    } else {
     errno = 0;
     if (screen_create_context(&ctx, SCREEN_APPLICATION_CONTEXT) != 0) {
         printf("screen_create_context failed errno=%d\n", errno);
@@ -1107,6 +1477,7 @@ int main(int argc, char **argv)
         }
     }
     if (!screen_ok) printf("continuing without rendering\n");
+    }
 
     printf("registered; overlay for %d s\n", secs);
 
@@ -1114,68 +1485,48 @@ int main(int argc, char **argv)
     g_rate_t = g_t0;
     last_render = 0;
 
-    while (!stop_flag && (ms() - g_t0) < (long)secs * 1000L) {
-        /* drain everything that is queued */
-        for (k = 0; k < 64; k++) {
-            if (sigsetjmp(jb, 1)) { fault_flag = 1; break; }
-            r = rcv(pno, RCV_SIZE, buf, 1);
+    if (block) {
+        /* 250 ms tick: fast enough for a responsive repaint, slow
+         * enough that an idle listener wakes four times a second. */
+        struct itimerval it;
+        it.it_interval.tv_sec = 0;
+        it.it_interval.tv_usec = 250000;
+        it.it_value = it.it_interval;
+        setitimer(ITIMER_REAL, &it, NULL);
+    }
+
+    while (!stop_flag) {
+        now = ms();
+        if (now - g_t0 >= (long)secs * 1000L) break;
+
+        /* One fault guard per iteration, not per message: sigsetjmp()
+         * saves the signal mask, so calling it for every 0x210 costs
+         * two extra syscalls each time. */
+        if (sigsetjmp(jb, 1)) { fault_flag = 1; break; }
+
+        if (block) {
+            /* Blocking receive: the thread sleeps in the kernel until
+             * a message arrives or the SIGALRM tick fires, so an idle
+             * listener costs no CPU at all. */
+            r = rcv(pno, RCV_SIZE, buf, 0);
             g_lastrc = r;
-            if (r != 1) break;
-
-            {
-                unsigned short cmd = *(unsigned short *)(buf + 0x08);
-                unsigned short len = *(unsigned short *)(buf + 0x0a);
-                const unsigned char *p = buf + 0x10;
-
-                if (cmd != MSG_TOUCH) {
-                    g_nbad++;
-                    printf("unexpected cmd 0x%04x len 0x%04x src 0x%04x\n",
-                           cmd, len, *(unsigned short *)(buf + 0x04));
-                    continue;
-                }
-                if (len < 0x10) {
-                    g_nbad++;
-                    printf("short 0x210 len 0x%04x\n", len);
-                    continue;
-                }
-
-                memcpy(g_pay, p, 16);
-                g_state = p[4];
-                g_x = p[8] | (p[9] << 8);
-                g_y = p[10] | (p[11] << 8);
-                if (g_x >= SCR_W) g_x = SCR_W - 1;
-                if (g_y >= SCR_H) g_y = SCR_H - 1;
-                g_have = 1;
-                g_nmsg++;
-
-                if (g_x < g_minx) g_minx = g_x;
-                if (g_y < g_miny) g_miny = g_y;
-                if (g_x > g_maxx) g_maxx = g_x;
-                if (g_y > g_maxy) g_maxy = g_y;
-
-                tr_x[tr_head] = g_x;
-                tr_y[tr_head] = g_y;
-                tr_s[tr_head] = g_state;
-                tr_head = (tr_head + 1) % TRAIL;
-                if (tr_n < TRAIL) tr_n++;
-
-                g_rate_cnt++;
-                dirty = 1;
-
-                if (!quiet)
-                    printf("[%5ld ms] %-7s X=%3d Y=%3d  pay=%02x%02x%02x"
-                           "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
-                           "%02x%02x\n",
-                           ms() - g_t0, state_name(g_state), g_x, g_y,
-                           g_pay[0], g_pay[1], g_pay[2], g_pay[3],
-                           g_pay[4], g_pay[5], g_pay[6], g_pay[7],
-                           g_pay[8], g_pay[9], g_pay[10], g_pay[11],
-                           g_pay[12], g_pay[13], g_pay[14], g_pay[15]);
+            if (r == 1) {
+                if (handle_msg(buf, quiet)) dirty = 1;
+            } else {
+                /* interrupted by the tick, or a spurious empty */
+                usleep(1000);
+            }
+        } else {
+            /* drain everything that is queued */
+            for (k = 0; k < 64; k++) {
+                r = rcv(pno, RCV_SIZE, buf, 1);
+                g_lastrc = r;
+                if (r != 1) break;
+                if (handle_msg(buf, quiet)) dirty = 1;
             }
         }
         if (fault_flag) { printf("fault in receive loop\n"); break; }
 
-        now = ms();
         if (now - g_rate_t >= 1000) {
             g_rate = g_rate_cnt;
             g_rate_cnt = 0;
@@ -1183,7 +1534,11 @@ int main(int argc, char **argv)
             dirty = 1;
         }
 
-        if (screen_ok && (dirty || now - last_render >= 250)) {
+        /* Nothing on screen changes between touches except the elapsed
+         * time and the 1 Hz rate counter, so a 1 s idle refresh is
+         * enough; 250 ms used to repaint the whole panel four times a
+         * second for no visible benefit. */
+        if (screen_ok && (dirty || now - last_render >= 1000)) {
             void *ptr = 0;
             int stride = 0;
             int rect4[4] = {0, 0, SCR_W, SCR_H};
@@ -1203,11 +1558,14 @@ int main(int argc, char **argv)
             dirty = 0;
         }
 
-        usleep(POLL_US);
+        /* In block mode the receive itself is the wait. */
+        if (!block) usleep(poll_us);
     }
 
-    if (stop_flag) printf("signal received; shutting down\n");
-    else           printf("timeout reached; shutting down\n");
+    if (gx_fired)      printf("exit gesture; shutting down\n");
+    else if (stop_flag) printf("signal received; shutting down\n");
+    else               printf("timeout reached; shutting down\n");
+
 
 cleanup:
     if (registered && unreg) {

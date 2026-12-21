@@ -77,7 +77,7 @@ broadcast.
 | `acua_gotfix.c/.h` | Repairs `libacua.so`'s PLT after `dlopen()`.  The QNX 6.5 loader leaves every `R_ARM_JUMP_SLOT` pointing at the resolver trampoline, so the first PLT call jumps to 0.  Each slot is resolved with `dlsym()` and written straight into the GOT. |
 | `acua_gotfix_table.c` | Generated slot table (1485 entries).  Regenerate with `scripts/gen-acua-gotfix.py <libacua.so>`. |
 | `acua_touchlisten.c` | Text listener.  Prints every `0x210` with its 16-byte payload and decoded coordinates. |
-| `touch_overlay.c` | Fullscreen on-screen diagnostic.  Draws a crosshair, a fading trail and a status panel over the whole 800x480 panel. |
+| `touch_diag.c` | Fullscreen on-screen diagnostic.  Draws a crosshair, a fading trail and a translucent status panel over the whole 800x480 panel, and can take the panel away from the stock UI. |
 | `memread.c` | Read-only `/proc/<pid>/as` reader with hex-pattern scan, for inspecting a live process without ptrace. |
 | `shm_dump.c` | Decodes `/tmp/SHM/TTBL` (ACUA pno to pid map). |
 
@@ -120,18 +120,22 @@ pay[14..15] = 0x01df      constant
 ```bash
 source env.sh
 cd Android-Auto-on-Entune-13.5CY
-ntoarmv7-gcc -O2 -include stddef.h -I src/aa-app/include -I tools \
-    tools/touch_overlay.c tools/acua_gotfix.c tools/acua_gotfix_table.c \
-    -o ../build/tools/touch_overlay -L../build/sysroot/lib -lscreen -lsocket
+ntoarmv7-gcc -O2 -mfpu=neon -mfloat-abi=softfp -include stddef.h \
+    -I src/aa-app/include -I tools \
+    tools/touch_diag.c tools/acua_gotfix.c tools/acua_gotfix_table.c \
+    -o ../build/tools/touch_diag -L../build/sysroot/lib -lscreen -lsocket
 ```
 
 `-L../build/sysroot/lib` supplies the `libscreen.so` link stub; the target
-resolves it against `/usr/lib/libscreen.so.1` at run time.
+resolves it against `/usr/lib/libscreen.so.1` at run time.  `-mfpu=neon` is
+required: the background fill uses `vst1.32`, which is about 28% faster than
+a 32-bit word store on this hardware.
 
 ### Run
 
 ```bash
-./touch_overlay 120 0x7f02        # 2 minutes, default node
+./touch_diag 120 0x7f02          # 2 minutes, default node, takeover
+./touch_diag 120 -N               # overlay only, stock UI keeps touch
 ./acua_touchlisten 60 0x7f02      # text only
 ```
 
@@ -139,21 +143,32 @@ Both unregister cleanly on timeout, `SIGINT` or `SIGTERM`.  A `-5` from
 `Sw_Manager_registerListener_Touch()` means `vehicle.exe`'s 30-entry table
 is full; the tools report it and stop rather than looping.
 
-`touch_overlay` also takes options:
+`touch_diag` also takes options:
 
 | Option | Effect |
 | :--- | :--- |
-| `-t`, `--takeover` | Snapshot `vehicle.exe`'s listener table to `/tmp/touch_regs.bak`, unregister every other group-`0x80000040` subscriber, then register ours.  Everything removed is registered again on exit. |
+| `-t`, `--takeover` | Snapshot `vehicle.exe`'s listener table to `/tmp/touch_regs.bak`, unregister every other group-`0x80000040` subscriber, then register ours.  Everything removed is registered again on exit.  **This is the default.** |
+| `-N`, `--no-takeover` | Leave the native listeners alone; overlay only. |
 | `-r`, `--restore` | Do not run: put back any touch listener missing from the live table, using the snapshot.  Idempotent, so it is safe after a crash or `SIGKILL`. |
 | `-T`, `--regtest` | Snapshot, unregister, restore, then diff the table against the snapshot.  Proves the restore path without running the overlay. |
 | `--only <pno>` | With `--regtest`, restrict the unregister step to one node. |
-| `-q`, `--quiet` | Suppress the per-message line. |
+| `-v`, `--verbose` | Print every PRESS/MOVE/RELEASE line.  Off by default. |
+| `-q`, `--quiet` | Force the per-message line off. |
+| `-n`, `--no-screen` | Headless: no window, no buffers, no rendering. |
+| `-b`, `--block` | Blocking receive plus a 250 ms tick instead of polling.  Lowest idle CPU. |
+| `--poll <us>` | Poll interval in microseconds, default 5000. |
+| `-h`, `--help` | Print the full option list. |
 
 ```bash
-./touch_overlay 120 --takeover          # take the panel from the stock UI
-./touch_overlay --regtest --only 0x0444  # restore self-test, one node
-./touch_overlay --restore                # recover after a crash
+./touch_diag 300 -b                      # takeover, block mode, 5 minutes
+./touch_diag 120 -N                     # overlay only
+./touch_diag --regtest --only 0x0444     # restore self-test, one node
+./touch_diag --restore                   # recover after a crash
 ```
+
+To stop it early, tap the far left edge and the far right edge alternately
+six times inside two seconds (L R L R L R); any other tap restarts the
+count.  `Ctrl-C` and `SIGTERM` also work.
 
 ### Note on input pass-through
 

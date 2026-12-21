@@ -1,13 +1,5 @@
 #!/bin/sh
 
-# Plaintext source of the unit-side script.  The unit runs this as
-# /fs/U0/start.sh, decoded from the encoded payload HfofshbSnnk.ti:
-#   python3 tools/entune_encode.py tools/start.sh tools/HfofshbSnnk.ti
-#
-# All backup output is written into
-#   /fs/U0/<Platform code>_<serial>
-# e.g. /fs/U0/13TDANNA-DA11_526741
-
 LC_ALL=C
 LANG=C
 export LC_ALL LANG

@@ -1,11 +1,10 @@
 #!/bin/sh
 
-# Please save this file with " LF " line terminators.
-# Created with:
-# cat > /fs/U0/HfofshbSnnk.ti.in
-# decode /fs/U0/HfofshbSnnk.ti.in /fs/U0/HfofshbSnnk.ti
+# Plaintext source of the unit-side script.  The unit runs this as
+# /fs/U0/start.sh, decoded from the encoded payload HfofshbSnnk.ti:
+#   python3 tools/entune_encode.py tools/start.sh tools/HfofshbSnnk.ti
 #
-# All output is written into
+# All backup output is written into
 #   /fs/U0/<Platform code>_<serial>
 # e.g. /fs/U0/13TDANNA-DA11_526741
 

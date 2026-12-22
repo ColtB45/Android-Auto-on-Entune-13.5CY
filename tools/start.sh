@@ -20,6 +20,11 @@ for f in /fs/U0/aa-app /map/aa-app ; do
 	fi
 done
 
+# Start Backup
+# All backup output is written into
+#   /fs/U0/<Platform code>_<serial>
+# e.g. /fs/U0/13TDANNA-DA11_526741
+
 # ---------------------------------------------------------------------------
 # Locate the per-unit NVRAM (SPID) directory.
 #   /fs/sd0/p3/sys/srid  is the normal mount

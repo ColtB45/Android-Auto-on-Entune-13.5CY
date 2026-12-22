@@ -1127,6 +1127,8 @@ class AcuaTouchSource
     if (!delivery_) {
       return;
     }
+    /* vehicle.exe's unregister path (FUN_00124570) only matches group
+     * 0x80000040; non-touch groups cannot be removed through this API. */
     const unsigned short stale[] = {0x7f01, 0x0000, kAcuaPno};
     for (size_t k = 0; k < sizeof(stale) / sizeof(stale[0]); ++k) {
       unsigned short op = stale[k];
@@ -1465,7 +1467,7 @@ class AcuaTouchSource
 
     int ok = 0, skip = 0, bad = 0;
     for (int i = 0; i < snapCount_; ++i) {
-      if (snap_[i].group != kAcuaCmdTouch) {
+      if (snap_[i].group != kAcuaCmdTouch || snap_[i].pno == kAcuaPno) {
         continue;
       }
       bool dup = false;
@@ -3489,6 +3491,14 @@ int main(int argc, char **argv) {
       retired.push_back({session, std::chrono::steady_clock::now()});
       session.reset();
       connection.reset();
+
+      /*
+       * Let the io-usb DEVICE_LEFT event mark the removed device before
+       * re-arming: an unplug often surfaces first as a bulk transfer error,
+       * and immediate LIBUSB_HOTPLUG_ENUMERATE would otherwise re-open the
+       * dying device for a doomed handshake.
+       */
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
 
       /* Re-register the hub watcher (LIBUSB_HOTPLUG_ENUMERATE catches a phone
        * that was already plugged back in while we were tearing down). */

@@ -29,11 +29,18 @@
  *   asio        runs the aasdk io_service (strands, promises, transports)
  */
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdarg>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <ucontext.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,9 +49,12 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/asoundlib.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -116,6 +126,10 @@
 #include <aap_protobuf/shared/MessageStatus.pb.h>
 
 #include "screen_video.h"
+
+extern "C" {
+#include "acua_gotfix.h"
+}
 
 namespace {
 
@@ -507,7 +521,11 @@ class InputSource
         static_cast<aap_protobuf::service::inputsource::message::PointerAction>(
             action));
 
-    logf("input: touch (%d,%d) action %d", x, y, action);
+    ++touchReports_;
+    if (action != 2 || touchReports_ <= 3 ||
+        (touchReports_ % 50) == 0) {
+      logf("input: touch (%d,%d) action %d", x, y, action);
+    }
 
     auto promise = aasdk::channel::SendPromise::defer(strand_);
     promise->then([]() {},
@@ -520,6 +538,7 @@ class InputSource
  private:
   boost::asio::io_service::strand &strand_;
   aasdk::channel::inputsource::IInputSourceService::Pointer service_;
+  unsigned long long touchReports_ = 0;
 };
 
 /*
@@ -643,6 +662,712 @@ class TouchCommandFile : public std::enable_shared_from_this<TouchCommandFile> {
   int fd_ = -1;
   off_t offset_ = 0;
   std::string line_;
+};
+
+/*
+ * Panel touch input through the ACUA Switch Manager IPC bus.
+ *
+ * The 13.5CY panel is an Atmel mXT540E that vehicle.exe polls over I2C
+ * and republishes as a 0x210 message on group 0x80000040.  We subscribe
+ * to that broadcast on a dedicated pthread (registration and _sys_RcvMsg
+ * are thread-bound) and post decoded touches to the input strand.
+ *
+ * libacua.so has no section headers and its PLT is left unresolved when
+ * dlopen()ed on QNX 6.5, so acua_gotfix_apply() repairs the GOT first.
+ *
+ * By default the native touch listeners (kingdom.exe, naviproxy.exe) are
+ * snapshotted to /tmp/touch_regs.bak and unregistered while aa-app runs,
+ * so touches do not also drive the stock UI.  They are restored on every
+ * clean exit path.  Set AA_TOUCH_NO_TAKEOVER=1 to leave them alone.
+ */
+namespace {
+
+constexpr unsigned kAcuaCmdTouch = 0x80000040u;
+constexpr unsigned short kAcuaMsgTouch = 0x210;
+constexpr unsigned short kAcuaRcvSize = 0x410;
+constexpr unsigned short kAcuaPno = 0x7f03;
+constexpr unsigned kAcuaRegCount = 0x14a7a4u;
+constexpr unsigned kAcuaRegBase = 0x14a7a8u;
+constexpr int kAcuaRegStride = 0x18;
+constexpr int kAcuaRegMax = 30;
+constexpr unsigned kAcuaOffGetPno = 0x6a584u;
+constexpr const char *kAcuaSnapPath = "/tmp/touch_regs.bak";
+
+struct AcuaRegEntry {
+  unsigned group;
+  unsigned short pno;
+  unsigned short interval;
+  unsigned short hres;
+  unsigned short vres;
+  unsigned char flag;
+  unsigned char op;
+  unsigned char dispatch;
+  unsigned char removed;
+};
+
+sigjmp_buf g_acuaJmp;
+volatile sig_atomic_t g_acuaGuard = 0;
+volatile sig_atomic_t g_acuaGuardThread = 0;
+volatile sig_atomic_t g_acuaFaulted = 0;
+
+void acuaWakeHandler(int) {}
+
+void acuaFaultHandler(int sig, siginfo_t *, void *) {
+  if (!g_acuaGuard ||
+      (int)pthread_self() != (int)g_acuaGuardThread) {
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);
+    raise(sig);
+    return;
+  }
+  g_acuaFaulted = 1;
+  siglongjmp(g_acuaJmp, 1);
+}
+
+}  // namespace
+
+class AcuaTouchSource
+    : public std::enable_shared_from_this<AcuaTouchSource> {
+ public:
+  typedef int (*fn_setup)(void);
+  typedef unsigned short (*fn_getpno)(void);
+  typedef int (*fn_setinfo)(unsigned short, unsigned, unsigned, unsigned);
+  typedef int (*fn_reg)(unsigned short, unsigned, unsigned short,
+                        unsigned short);
+  typedef void (*fn_unreg)(unsigned short);
+  typedef int (*fn_delivery)(unsigned short, unsigned, unsigned char,
+                             unsigned char, unsigned short, unsigned short,
+                             unsigned short);
+  typedef int (*fn_delivery_local)(unsigned short, unsigned, unsigned char,
+                                   unsigned char);
+  typedef int (*fn_rcv)(unsigned short, unsigned short, void *, int);
+  typedef int (*fn_regnode)(unsigned, int, int);
+
+  AcuaTouchSource(boost::asio::io_service::strand &strand,
+                  std::shared_ptr<InputSource> input)
+      : strand_(strand), input_(std::move(input)) {}
+
+  ~AcuaTouchSource() { stop(); }
+
+  bool start() {
+    if (started_) {
+      return true;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = acuaFaultHandler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+
+    struct sigaction wake;
+    memset(&wake, 0, sizeof(wake));
+    wake.sa_handler = acuaWakeHandler;
+    wake.sa_flags = 0;  /* no SA_RESTART: must interrupt _sys_RcvMsg */
+    sigemptyset(&wake.sa_mask);
+    sigaction(SIGUSR1, &wake, nullptr);
+
+    g_acuaFaulted = 0;
+    stop_.store(false);
+    done_.store(false);
+    int rc = pthread_create(&thread_, nullptr, &AcuaTouchSource::threadMain,
+                            this);
+    if (rc != 0) {
+      logf("touch: pthread_create failed: %d", rc);
+      thread_ = 0;
+      return false;
+    }
+    started_ = true;
+    return true;
+  }
+
+  void stop() {
+    if (!started_) {
+      return;
+    }
+    stop_.store(true);
+    pthread_t thread = thread_;
+    for (int i = 0; i < 1000 && !done_.load(); ++i) {
+      pthread_kill(thread, SIGUSR1);
+      usleep(5000);
+    }
+    pthread_join(thread, nullptr);
+    thread_ = 0;
+    started_ = false;
+    logf("touch: ACUA listener stopped");
+  }
+
+ private:
+  static void *threadMain(void *arg) {
+    AcuaTouchSource *self = static_cast<AcuaTouchSource *>(arg);
+    self->run();
+    self->done_.store(true);
+    return nullptr;
+  }
+
+  template <typename Fn>
+  bool guarded(const char *what, Fn fn) {
+    g_acuaGuardThread = (sig_atomic_t)pthread_self();
+    g_acuaGuard = 1;
+    if (sigsetjmp(g_acuaJmp, 1) != 0) {
+      g_acuaGuard = 0;
+      g_acuaFaulted = 1;
+      logf("touch: fault in libacua during %s", what);
+      return false;
+    }
+    fn();
+    g_acuaGuard = 0;
+    return true;
+  }
+
+  void run() {
+    logf("touch: starting ACUA listener on pno 0x%04x", kAcuaPno);
+
+    bool ok = guarded("bootstrap", [this]() { bootstrap(); });
+    if (!ok || !ready_) {
+      cleanup(true);
+      return;
+    }
+
+    drainStale();
+    if (g_acuaFaulted) {
+      cleanup(true);
+      return;
+    }
+
+    takeoverNative();
+    if (g_acuaFaulted) {
+      cleanup(true);
+      return;
+    }
+
+    int rc = -1;
+    if (!guarded("register", [this, &rc]() {
+          rc = reg_(kAcuaPno, 20, 800, 480);
+        })) {
+      cleanup(true);
+      return;
+    }
+    logf("touch: register(0x%04x, 20, 800, 480) -> %d", kAcuaPno, rc);
+    if (rc != 0) {
+      if (rc == -5) {
+        logf("touch: registration table full (-5); not retrying");
+      } else if (rc == -4) {
+        logf("touch: registration bad arguments (-4)");
+      } else {
+        logf("touch: registration failed with 0x%08x", (unsigned)rc);
+      }
+      cleanup(false);
+      return;
+    }
+    registered_ = true;
+    logf("touch: registered; listening for panel touches");
+
+    unsigned char buf[kAcuaRcvSize];
+    while (!stop_.load()) {
+      int r = 0;
+      if (!guarded("receive", [&]() {
+            r = rcv_(kAcuaPno, kAcuaRcvSize, buf, 0);
+          })) {
+        break;
+      }
+      if (r == 1) {
+        decode(buf);
+      } else if (r != 4) {
+        /* Interrupted, spurious empty, or unexpected status. */
+        usleep(1000);
+      }
+    }
+
+    if (g_acuaFaulted) {
+      logf("touch: stopping after libacua fault");
+    } else {
+      logf("touch: stopping listener");
+    }
+    bool hadFault = g_acuaFaulted != 0;
+    cleanup(true);
+    if (hadFault || g_acuaFaulted) {
+      logf("touch: exiting after libacua fault without teardown");
+      _exit(9);
+    }
+  }
+
+  void bootstrap() {
+    if (!dlopen("/fs/sd0/libcpp.so.4", RTLD_NOW | RTLD_GLOBAL)) {
+      logf("touch: libcpp preload failed: %s", dlerror());
+    }
+    H_ = dlopen("/fs/sd0/libacua.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!H_) {
+      logf("touch: dlopen libacua failed: %s", dlerror());
+      return;
+    }
+
+    base_ = (unsigned)dlsym(H_, "_sys_GetPno") - kAcuaOffGetPno;
+    if (acua_gotfix_apply(H_, base_) < 0) {
+      logf("touch: GOT repair failed (base 0x%08x)", base_);
+      return;
+    }
+
+    setup_ = reinterpret_cast<fn_setup>(dlsym(H_, "_sys_SetupMM21API"));
+    getpno_ = reinterpret_cast<fn_getpno>(dlsym(H_, "_sys_GetPno"));
+    setinfo_ = reinterpret_cast<fn_setinfo>(dlsym(H_, "_sys_SetThreadInfo"));
+    reg_ = reinterpret_cast<fn_reg>(
+        dlsym(H_, "Sw_Manager_registerListener_Touch"));
+    unreg_ = reinterpret_cast<fn_unreg>(
+        dlsym(H_, "Sw_Manager_unregisterListener_Touch"));
+    delivery_ = reinterpret_cast<fn_delivery>(
+        dlsym(H_, "_Z24Sw_Manager_DeliveryEntrytjhhttt"));
+    deliveryLocal_ = reinterpret_cast<fn_delivery_local>(
+        dlsym(H_, "Sw_Manager_DeliveryEntry_Local"));
+    rcv_ = reinterpret_cast<fn_rcv>(dlsym(H_, "_sys_RcvMsg"));
+    regnode_ = reinterpret_cast<fn_regnode>(
+        dlsym(H_, "ArtMsg_RegisterNode_mm21"));
+
+    if (!setup_ || !getpno_ || !setinfo_ || !reg_ || !rcv_) {
+      logf("touch: missing libacua symbols");
+      return;
+    }
+
+    int r = setup_();
+    logf("touch: SetupMM21API -> %d", r);
+    r = setinfo_(kAcuaPno, (unsigned)getpid(),
+                 (unsigned)pthread_self(), 0);
+    logf("touch: SetThreadInfo -> %d", r);
+    unsigned short pno = getpno_();
+    logf("touch: GetPno -> 0x%04x (requested 0x%04x)", pno, kAcuaPno);
+    if (pno != kAcuaPno) {
+      logf("touch: _sys_GetPno did not accept 0x%04x; stopping", kAcuaPno);
+      return;
+    }
+    pno_ = pno;
+
+    if (regnode_) {
+      r = regnode_(pno_, (int)getpid(), (int)pthread_self());
+      logf("touch: ArtMsg_RegisterNode_mm21 -> %d", r);
+    } else {
+      logf("touch: ArtMsg_RegisterNode_mm21 unavailable");
+    }
+
+    ready_ = true;
+  }
+
+  void drainStale() {
+    if (!delivery_) {
+      return;
+    }
+    const unsigned short stale[] = {0x7f01, 0x0000, kAcuaPno};
+    for (size_t k = 0; k < sizeof(stale) / sizeof(stale[0]); ++k) {
+      unsigned short op = stale[k];
+      int removed = 0;
+      int r = 0;
+      for (int it = 0; it < 40; ++it) {
+        if (!guarded("drain", [&]() {
+              r = delivery_(op, kAcuaCmdTouch, 2, 1, 0, 0, 0);
+            })) {
+          return;
+        }
+        if ((unsigned)r == 0xfffffffc) {
+          break;
+        }
+        if (r == 0) {
+          ++removed;
+          continue;
+        }
+        break;
+      }
+      if (removed > 0) {
+        logf("touch: drained %d stale entry(ies) for pno 0x%04x", removed,
+             op);
+      }
+    }
+  }
+
+  void takeoverNative() {
+    if (getenv("AA_TOUCH_NO_TAKEOVER") != nullptr) {
+      logf("touch: native takeover disabled; passive listen only");
+      return;
+    }
+    if (!delivery_) {
+      logf("touch: DeliveryEntry unavailable; no takeover");
+      return;
+    }
+
+    int pid = findVehiclePid();
+    if (pid <= 0) {
+      logf("touch: vehicle.exe not found; passive listen only");
+      return;
+    }
+
+    int n = readRegs(pid, snap_, kAcuaRegMax);
+    if (n <= 0) {
+      logf("touch: cannot read listener table of pid %d", pid);
+      return;
+    }
+    vehiclePid_ = pid;
+    snapCount_ = n;
+    haveSnap_ = true;
+
+    logf("touch: takeover: vehicle.exe pid %d, %d listener entries", pid, n);
+    if (snapWrite(pid, snap_, n) != 0) {
+      logf("touch: WARNING cannot write %s", kAcuaSnapPath);
+    } else {
+      logf("touch: snapshot saved to %s", kAcuaSnapPath);
+    }
+
+    unsigned short done[kAcuaRegMax];
+    int ndone = 0;
+    for (int i = 0; i < n; ++i) {
+      if (snap_[i].group != kAcuaCmdTouch || snap_[i].pno == kAcuaPno) {
+        continue;
+      }
+      int j;
+      for (j = 0; j < ndone; ++j) {
+        if (done[j] == snap_[i].pno) {
+          break;
+        }
+      }
+      if (j < ndone) {
+        continue;
+      }
+      done[ndone++] = snap_[i].pno;
+
+      unsigned short op = snap_[i].pno;
+      int r = -1;
+      if (!guarded("takeover unregister", [&]() {
+            r = delivery_(op, kAcuaCmdTouch, 2, 1, 0, 0, 0);
+          })) {
+        return;
+      }
+      logf("touch: takeover unregister 0x%04x -> %d", op, r);
+      if (r == 0) {
+        for (int k = 0; k < n; ++k) {
+          if (snap_[k].pno == op && snap_[k].group == kAcuaCmdTouch) {
+            snap_[k].removed = 1;
+          }
+        }
+      }
+    }
+
+    AcuaRegEntry cur[kAcuaRegMax];
+    int nc = readRegs(pid, cur, kAcuaRegMax);
+    if (nc >= 0) {
+      int left = 0;
+      for (int i = 0; i < nc; ++i) {
+        if (cur[i].group == kAcuaCmdTouch && cur[i].pno != kAcuaPno) {
+          ++left;
+        }
+      }
+      logf("touch: %d native touch listener(s) left", left);
+    }
+    logf("touch: native UI touch is OFF until aa-app exits");
+  }
+
+  void cleanup(bool restore) {
+    if (registered_) {
+      if (guarded("unregister", [this]() {
+            if (unreg_) {
+              unreg_(pno_);
+            }
+          })) {
+        logf("touch: unregistered 0x%04x", pno_);
+      }
+      registered_ = false;
+    }
+
+    if (restore && haveSnap_ && delivery_ && vehiclePid_ > 0) {
+      if (guarded("restore", [this]() { restoreEntries(); })) {
+      }
+    }
+  }
+
+  void decode(const unsigned char *buf) {
+    unsigned short cmd = *(const unsigned short *)(buf + 0x08);
+    unsigned short len = *(const unsigned short *)(buf + 0x0a);
+    const unsigned char *p = buf + 0x10;
+
+    if (cmd != kAcuaMsgTouch) {
+      if (badMessages_ < 5) {
+        logf("touch: unexpected ACUA cmd 0x%04x len 0x%04x", cmd, len);
+      }
+      ++badMessages_;
+      return;
+    }
+    if (len < 0x10) {
+      if (badMessages_ < 5) {
+        logf("touch: short ACUA 0x210 len 0x%04x", len);
+      }
+      ++badMessages_;
+      return;
+    }
+
+    int state = p[4];
+    int x = p[8] | (p[9] << 8);
+    int y = p[10] | (p[11] << 8);
+    if (x >= kDisplayWidth) {
+      x = kDisplayWidth - 1;
+    }
+    if (y >= kDisplayHeight) {
+      y = kDisplayHeight - 1;
+    }
+    if (x < 0) {
+      x = 0;
+    }
+    if (y < 0) {
+      y = 0;
+    }
+
+    if (state == 2) {  /* press */
+      down_ = true;
+      lastX_ = x;
+      lastY_ = y;
+      postTouch(x, y, 0);
+    } else if (state == 1) {  /* move */
+      if (!down_) {
+        down_ = true;
+        lastX_ = x;
+        lastY_ = y;
+        postTouch(x, y, 0);
+      } else if (x != lastX_ || y != lastY_) {
+        lastX_ = x;
+        lastY_ = y;
+        postTouch(x, y, 2);
+      }
+    } else if (state == 4) {  /* release */
+      if (down_) {
+        down_ = false;
+        lastX_ = x;
+        lastY_ = y;
+        postTouch(x, y, 1);
+      }
+    }
+  }
+
+  void postTouch(int x, int y, int action) {
+    auto input = input_;
+    strand_.post([input, x, y, action]() {
+      input->sendTouch(x, y, action);
+    });
+  }
+
+  static int asOpen(int pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/as", pid);
+    return open(path, O_RDONLY);
+  }
+
+  static bool asRead(int fd, unsigned addr, void *buf, int len) {
+    unsigned char *p = static_cast<unsigned char *>(buf);
+    int got = 0;
+    if (lseek(fd, (off_t)addr, SEEK_SET) == (off_t)-1) {
+      return false;
+    }
+    while (got < len) {
+      int n = (int)read(fd, p + got, (size_t)(len - got));
+      if (n <= 0) {
+        return false;
+      }
+      got += n;
+    }
+    return true;
+  }
+
+  static int readRegs(int pid, AcuaRegEntry *out, int max) {
+    unsigned char b[kAcuaRegMax * kAcuaRegStride];
+    unsigned char c[4];
+    unsigned cnt;
+    int fd, i, n;
+
+    fd = asOpen(pid);
+    if (fd < 0) {
+      return -1;
+    }
+    if (!asRead(fd, kAcuaRegCount, c, 4)) {
+      close(fd);
+      return -1;
+    }
+    memcpy(&cnt, c, 4);
+    if (cnt > (unsigned)kAcuaRegMax) {
+      cnt = (unsigned)kAcuaRegMax;
+    }
+    if (cnt > (unsigned)max) {
+      cnt = (unsigned)max;
+    }
+    n = (int)cnt * kAcuaRegStride;
+    if (n && !asRead(fd, kAcuaRegBase, b, n)) {
+      close(fd);
+      return -1;
+    }
+    close(fd);
+
+    for (i = 0; i < (int)cnt; ++i) {
+      const unsigned char *p = b + i * kAcuaRegStride;
+      memcpy(&out[i].group, p, 4);
+      memcpy(&out[i].pno, p + 4, 2);
+      out[i].flag = p[6];
+      out[i].op = p[7];
+      memcpy(&out[i].interval, p + 8, 2);
+      memcpy(&out[i].hres, p + 10, 2);
+      memcpy(&out[i].vres, p + 12, 2);
+      out[i].dispatch = p[0x10];
+      out[i].removed = 0;
+    }
+    return (int)cnt;
+  }
+
+  static bool pidLooksLikeVehicle(int pid) {
+    AcuaRegEntry e[kAcuaRegMax];
+    int n = readRegs(pid, e, kAcuaRegMax);
+    if (n <= 0) {
+      return false;
+    }
+    if (e[0].group != kAcuaCmdTouch && e[0].group != 0x80000041u &&
+        e[0].group != 0x80000042u) {
+      return false;
+    }
+    return e[0].pno != 0;
+  }
+
+  static int findVehiclePid() {
+    FILE *f = popen("pidin ar 2>/dev/null", "r");
+    int pid = 0;
+    if (f) {
+      char line[256];
+      while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, "vehicle.exe")) {
+          pid = atoi(line);
+          break;
+        }
+      }
+      pclose(f);
+    }
+    if (pid > 0) {
+      return pid;
+    }
+
+    DIR *d = opendir("/proc");
+    if (d) {
+      struct dirent *de;
+      while ((de = readdir(d)) != nullptr) {
+        int p = atoi(de->d_name);
+        if (p <= 0) {
+          continue;
+        }
+        if (pidLooksLikeVehicle(p)) {
+          pid = p;
+          break;
+        }
+      }
+      closedir(d);
+    }
+    return pid;
+  }
+
+  static int snapWrite(int pid, const AcuaRegEntry *e, int n) {
+    FILE *f = fopen(kAcuaSnapPath, "w");
+    if (!f) {
+      return -1;
+    }
+    fprintf(f, "# touch_overlay listener snapshot, vehicle.exe pid %d\n", pid);
+    fprintf(f, "# idx group      pno  interval hres vres flag op disp\n");
+    for (int i = 0; i < n; ++i) {
+      fprintf(f, "%d %08x %04x %u %u %u %u %u %u\n", i, e[i].group,
+              e[i].pno, e[i].interval, e[i].hres, e[i].vres, e[i].flag,
+              e[i].op, e[i].dispatch);
+    }
+    fclose(f);
+    return 0;
+  }
+
+  void restoreEntries() {
+    AcuaRegEntry cur[kAcuaRegMax];
+    int nc = readRegs(vehiclePid_, cur, kAcuaRegMax);
+    if (nc < 0) {
+      logf("touch: restore cannot read listener table");
+      return;
+    }
+
+    int ok = 0, skip = 0, bad = 0;
+    for (int i = 0; i < snapCount_; ++i) {
+      if (snap_[i].group != kAcuaCmdTouch) {
+        continue;
+      }
+      bool dup = false;
+      for (int j = 0; j < nc; ++j) {
+        if (cur[j].group == snap_[i].group && cur[j].pno == snap_[i].pno &&
+            cur[j].interval == snap_[i].interval &&
+            cur[j].hres == snap_[i].hres &&
+            cur[j].vres == snap_[i].vres &&
+            cur[j].dispatch == snap_[i].dispatch) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) {
+        ++skip;
+        continue;
+      }
+
+      int r;
+      if (snap_[i].dispatch) {
+        if (!deliveryLocal_) {
+          ++bad;
+          logf("touch: restore 0x%04x local, DeliveryEntry_Local missing",
+               snap_[i].pno);
+          continue;
+        }
+        r = deliveryLocal_(snap_[i].pno, snap_[i].group, 1, snap_[i].flag);
+      } else {
+        r = delivery_(snap_[i].pno, snap_[i].group, 1, snap_[i].flag,
+                      snap_[i].interval, snap_[i].hres, snap_[i].vres);
+      }
+      if (r == 0) {
+        ++ok;
+      } else {
+        ++bad;
+        logf("touch: restore 0x%04x group 0x%08x -> %d", snap_[i].pno,
+             snap_[i].group, r);
+      }
+    }
+    logf("touch: restore %d re-registered, %d already present, %d failed", ok,
+         skip, bad);
+  }
+
+  boost::asio::io_service::strand &strand_;
+  std::shared_ptr<InputSource> input_;
+  pthread_t thread_ = 0;
+  bool started_ = false;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> done_{false};
+
+  void *H_ = nullptr;
+  unsigned base_ = 0;
+  fn_setup setup_ = nullptr;
+  fn_getpno getpno_ = nullptr;
+  fn_setinfo setinfo_ = nullptr;
+  fn_reg reg_ = nullptr;
+  fn_unreg unreg_ = nullptr;
+  fn_delivery delivery_ = nullptr;
+  fn_delivery_local deliveryLocal_ = nullptr;
+  fn_rcv rcv_ = nullptr;
+  fn_regnode regnode_ = nullptr;
+  unsigned short pno_ = 0;
+  bool ready_ = false;
+  bool registered_ = false;
+
+  AcuaRegEntry snap_[kAcuaRegMax];
+  int snapCount_ = 0;
+  bool haveSnap_ = false;
+  int vehiclePid_ = 0;
+
+  bool down_ = false;
+  int lastX_ = -1;
+  int lastY_ = -1;
+  int badMessages_ = 0;
 };
 
 /*
@@ -907,13 +1632,473 @@ class SensorSource
   aasdk::channel::sensorsource::ISensorSourceService::Pointer service_;
 };
 
+struct AudioFormat {
+  int rate;
+  int channels;
+};
+
 /*
- * Media audio sink channel (ChannelId::MEDIA_SINK_MEDIA_AUDIO).
+ * ALSA playback queue for one Android Auto audio stream.
  *
- * Advertised because the phone requires somewhere to send media audio.
- * The samples are counted and discarded for now; playback is a later
- * milestone.  Every frame is acked so the phone's flow control keeps
- * running.
+ * consume() runs on the asio strand and must return immediately so acks keep
+ * flowing to the phone.  Blocking writes to the target's audio buffer therefore
+ * happen on a dedicated writer thread, fed through a bounded ring buffer.  If
+ * the device falls behind, the oldest audio is dropped instead of stalling the
+ * protocol path.
+ *
+ * Default device is card 1, device 1 (SW MIX PCM): card 1 is the master
+ * playback McASP on this unit, and its software mixer lets media and guidance
+ * play concurrently on separate subchannels.  Card 0 (mcasp=2) is a slave
+ * capture port in the boot configuration and cannot clock playback.
+ * AA_AUDIO_DEVICE=card,dev overrides the pair; AA_AUDIO_DEVICE=preferred uses
+ * snd_pcm_open_preferred().
+ */
+class AudioOutput {
+ public:
+  AudioOutput(const char *tag, AudioFormat initial)
+      : tag_(tag),
+        rate_(initial.rate),
+        channels_(initial.channels),
+        frameBytes_(initial.channels * 2),
+        card_(1),
+        dev_(1),
+        usePreferred_(false),
+        pcm_(nullptr),
+        fd_(-1),
+        fragBytes_(0),
+        openedRate_(0),
+        openedChannels_(0),
+        formatEpoch_(1),
+        openEpoch_(0),
+        stop_(false),
+        droppedBytes_(0),
+        underruns_(0),
+        writeErrors_(0) {
+    parseDevice();
+    ring_.resize(kRingBytes);
+    thread_ = std::thread([this]() { writerLoop(); });
+  }
+
+  ~AudioOutput() {
+    stop_.store(true);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_.store(true);
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    closePcm();
+  }
+
+  void configure(int rate, int channels) {
+    if (rate <= 0 || channels <= 0) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (rate == rate_ && channels == channels_) {
+      return;
+    }
+    logf("%s: format %d Hz/%d ch -> %d Hz/%d ch", tag_, rate_, channels_,
+         rate, channels);
+    rate_ = rate;
+    channels_ = channels;
+    frameBytes_ = channels * 2;
+    head_ = count_ = 0;
+    ++formatEpoch_;
+    cv_.notify_all();
+  }
+
+  void enqueue(const void *data, size_t bytes) {
+    if (data == nullptr || bytes == 0) {
+      return;
+    }
+
+    size_t dropped = 0;
+    unsigned long long droppedTotal = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const size_t fb = frameBytes_ > 0 ? static_cast<size_t>(frameBytes_) : 2;
+      size_t usable = bytes - (bytes % fb);
+      if (usable == 0) {
+        return;
+      }
+      const uint8_t *src = static_cast<const uint8_t *>(data);
+
+      /* A single packet larger than the ring: keep its newest samples. */
+      if (usable > ring_.size()) {
+        size_t keep = (ring_.size() / fb) * fb;
+        src += usable - keep;
+        dropped += usable - keep;
+        usable = keep;
+      }
+
+      if (count_ + usable > ring_.size()) {
+        size_t need = count_ + usable - ring_.size();
+        size_t drop = ((need + fb - 1) / fb) * fb;
+        if (drop > count_) {
+          drop = (count_ / fb) * fb;
+        }
+        head_ = (head_ + drop) % ring_.size();
+        count_ -= drop;
+        dropped += drop;
+      }
+
+      size_t pos = (head_ + count_) % ring_.size();
+      size_t first = std::min(usable, ring_.size() - pos);
+      memcpy(ring_.data() + pos, src, first);
+      if (usable > first) {
+        memcpy(ring_.data(), src + first, usable - first);
+      }
+      count_ += usable;
+      droppedBytes_ += dropped;
+      droppedTotal = droppedBytes_;
+      cv_.notify_one();
+    }
+
+    if (dropped > 0 && (droppedTotal <= 20000 || droppedTotal % 100000 < dropped)) {
+      logf("%s: output queue full, dropped %zu bytes (total %llu bytes)",
+           tag_, dropped, droppedTotal);
+    }
+  }
+
+ private:
+  static constexpr size_t kRingBytes = 1u << 20;  /* ~5 s at 48 kHz stereo */
+
+  void parseDevice() {
+    const char *env = getenv("AA_AUDIO_DEVICE");
+    if (env == nullptr || *env == '\0') {
+      return;
+    }
+    if (strcmp(env, "preferred") == 0) {
+      usePreferred_ = true;
+      return;
+    }
+    int card = 0;
+    int dev = 0;
+    if (sscanf(env, "%d,%d", &card, &dev) == 2 && card >= 0 && dev >= 0) {
+      card_ = card;
+      dev_ = dev;
+      usePreferred_ = false;
+    } else {
+      logf("%s: bad AA_AUDIO_DEVICE='%s' (expected preferred or card,dev)",
+           tag_, env);
+    }
+  }
+
+  void closePcm() {
+    if (pcm_ != nullptr) {
+      snd_pcm_plugin_flush(pcm_, SND_PCM_CHANNEL_PLAYBACK);
+      snd_pcm_close(pcm_);
+      pcm_ = nullptr;
+      fd_ = -1;
+    }
+  }
+
+  bool openPcm(int rate, int channels, int epoch) {
+    snd_pcm_t *pcm = nullptr;
+    int card = card_;
+    int dev = dev_;
+    int r;
+    if (usePreferred_) {
+      r = snd_pcm_open_preferred(&pcm, &card, &dev, SND_PCM_OPEN_PLAYBACK);
+    } else {
+      r = snd_pcm_open(&pcm, card, dev, SND_PCM_OPEN_PLAYBACK);
+    }
+    if (r < 0) {
+      logf("%s: open card=%d dev=%d failed: %s (%d)", tag_, card, dev,
+           snd_strerror(r), r);
+      return false;
+    }
+
+    snd_pcm_plugin_set_disable(pcm, PLUGIN_DISABLE_MMAP);
+
+    snd_pcm_channel_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.channel = SND_PCM_CHANNEL_PLAYBACK;
+    r = snd_pcm_plugin_info(pcm, &info);
+    if (r < 0) {
+      logf("%s: plugin_info failed: %s (%d)", tag_, snd_strerror(r), r);
+      snd_pcm_close(pcm);
+      return false;
+    }
+
+    const int frameBytes = channels * 2;
+    int frag = rate * frameBytes * 20 / 1000;  /* ~20 ms */
+    if (info.min_fragment_size > 0 && frag < info.min_fragment_size) {
+      frag = info.min_fragment_size;
+    }
+    if (info.max_fragment_size > 0 && frag > info.max_fragment_size) {
+      frag = info.max_fragment_size;
+    }
+    if (frag < frameBytes) {
+      frag = frameBytes;
+    }
+    frag -= frag % frameBytes;
+    if (frag < frameBytes) {
+      frag = frameBytes;
+    }
+
+    snd_pcm_channel_params_t params;
+    memset(&params, 0, sizeof(params));
+    params.channel = SND_PCM_CHANNEL_PLAYBACK;
+    params.mode = SND_PCM_MODE_BLOCK;
+    params.start_mode = SND_PCM_START_FULL;
+    params.stop_mode = SND_PCM_STOP_STOP;
+    params.format.interleave = 1;
+    params.format.format = SND_PCM_SFMT_S16_LE;
+    params.format.rate = rate;
+    params.format.voices = channels;
+    params.buf.block.frag_size = frag;
+    params.buf.block.frags_min = 2;
+    params.buf.block.frags_max = 4;
+    snprintf(params.sw_mixer_subchn_name,
+             sizeof(params.sw_mixer_subchn_name), "%s", tag_);
+
+    r = snd_pcm_plugin_params(pcm, &params);
+    if (r < 0) {
+      logf("%s: params failed: %s (%d) why_failed=%u", tag_, snd_strerror(r),
+           r, (unsigned)params.why_failed);
+      snd_pcm_close(pcm);
+      return false;
+    }
+
+    snd_pcm_channel_setup_t setup;
+    memset(&setup, 0, sizeof(setup));
+    setup.channel = SND_PCM_CHANNEL_PLAYBACK;
+    r = snd_pcm_plugin_setup(pcm, &setup);
+    if (r < 0) {
+      logf("%s: setup failed: %s (%d)", tag_, snd_strerror(r), r);
+      snd_pcm_close(pcm);
+      return false;
+    }
+
+    r = snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_PLAYBACK);
+    if (r < 0) {
+      logf("%s: prepare failed: %s (%d)", tag_, snd_strerror(r), r);
+      snd_pcm_close(pcm);
+      return false;
+    }
+
+    int fd = snd_pcm_file_descriptor(pcm, SND_PCM_CHANNEL_PLAYBACK);
+    if (fd < 0) {
+      logf("%s: file_descriptor failed: %s (%d)", tag_, snd_strerror(fd), fd);
+      snd_pcm_close(pcm);
+      return false;
+    }
+
+    pcm_ = pcm;
+    fd_ = fd;
+    fragBytes_ = setup.buf.block.frag_size > 0 ? setup.buf.block.frag_size
+                                               : frag;
+    openedRate_ = setup.format.rate > 0 ? setup.format.rate : rate;
+    openedChannels_ = setup.format.voices > 0 ? setup.format.voices : channels;
+    openEpoch_ = epoch;
+    logf("%s: opened card %d dev %d%s %d Hz %d ch frag %d frags %d",
+         tag_, card, dev, usePreferred_ ? " (preferred)" : "",
+         openedRate_, openedChannels_, fragBytes_, setup.buf.block.frags);
+    return true;
+  }
+
+  void recoverIfNeeded() {
+    if (pcm_ == nullptr) {
+      return;
+    }
+    snd_pcm_channel_status_t status;
+    memset(&status, 0, sizeof(status));
+    status.channel = SND_PCM_CHANNEL_PLAYBACK;
+    int r = snd_pcm_plugin_status(pcm_, &status);
+    if (r < 0) {
+      return;
+    }
+    if (status.status == SND_PCM_STATUS_UNDERRUN ||
+        status.status == SND_PCM_STATUS_ERROR ||
+        status.status == SND_PCM_STATUS_READY) {
+      ++underruns_;
+      if (underruns_ <= 3 || underruns_ % 100 == 0) {
+        logf("%s: underrun/error status %d, preparing (count %llu)", tag_,
+             status.status, (unsigned long long)underruns_);
+      }
+      r = snd_pcm_plugin_prepare(pcm_, SND_PCM_CHANNEL_PLAYBACK);
+      if (r < 0) {
+        logf("%s: recover prepare failed: %s (%d)", tag_, snd_strerror(r), r);
+      }
+    }
+  }
+
+  bool popLocked(uint8_t *dest, size_t bytes) {
+    if (bytes > count_) {
+      return false;
+    }
+    size_t first = std::min(bytes, ring_.size() - head_);
+    memcpy(dest, ring_.data() + head_, first);
+    if (bytes > first) {
+      memcpy(dest + first, ring_.data(), bytes - first);
+    }
+    head_ = (head_ + bytes) % ring_.size();
+    count_ -= bytes;
+    return true;
+  }
+
+  void writerLoop() {
+    std::vector<uint8_t> chunk;
+    int fails = 0;
+
+    while (!stop_.load()) {
+      int rate;
+      int channels;
+      int epoch;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this]() { return stop_.load() || count_ > 0; });
+        if (stop_.load()) {
+          break;
+        }
+        rate = rate_;
+        channels = channels_;
+        epoch = formatEpoch_;
+      }
+
+      if (pcm_ != nullptr &&
+          (epoch != openEpoch_ || rate != openedRate_ ||
+           channels != openedChannels_)) {
+        closePcm();
+      }
+      if (pcm_ == nullptr) {
+        if (!openPcm(rate, channels, epoch)) {
+          ++fails;
+          if (fails <= 3 || fails % 100 == 0) {
+            logf("%s: retrying playback open (attempt %d)", tag_, fails);
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          continue;
+        }
+        fails = 0;
+      }
+
+      size_t want = 0;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_.load() || count_ == 0) {
+          continue;
+        }
+        if (formatEpoch_ != epoch || rate_ != rate || channels_ != channels) {
+          continue;
+        }
+        const size_t fb = frameBytes_ > 0 ? static_cast<size_t>(frameBytes_) : 2;
+        const size_t maxChunk = fragBytes_ > 0
+                                    ? static_cast<size_t>(fragBytes_)
+                                    : 4096;
+        want = std::min(count_, maxChunk);
+        want -= want % fb;
+        if (want == 0) {
+          continue;
+        }
+        chunk.resize(want);
+        popLocked(chunk.data(), want);
+      }
+
+      size_t offset = 0;
+      int stalls = 0;
+      while (offset < want && !stop_.load()) {
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          if (formatEpoch_ != epoch) {
+            offset = want;  /* format changed; discard old chunk */
+            break;
+          }
+        }
+
+        fd_set writeSet;
+        FD_ZERO(&writeSet);
+        FD_SET(fd_, &writeSet);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 50000;
+        int sel = select(fd_ + 1, nullptr, &writeSet, nullptr, &tv);
+        if (sel < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          logf("%s: select failed errno=%d (%s)", tag_, errno,
+               strerror(errno));
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          continue;
+        }
+        if (sel == 0) {
+          recoverIfNeeded();
+          continue;
+        }
+
+        errno = 0;
+        ssize_t written =
+            snd_pcm_plugin_write(pcm_, chunk.data() + offset, want - offset);
+        if (written > 0) {
+          offset += static_cast<size_t>(written);
+          stalls = 0;
+          continue;
+        }
+
+        int err = errno;
+        if (written == 0 || err == EAGAIN || err == EINTR) {
+          recoverIfNeeded();
+          ++stalls;
+          if (stalls == 1 || stalls % 500 == 0) {
+            logf("%s: playback buffer full (attempt %d)", tag_, stalls);
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          continue;
+        }
+
+        ++writeErrors_;
+        if (writeErrors_ <= 3 || writeErrors_ % 100 == 0) {
+          logf("%s: write error %zd errno=%d (%s)", tag_, written, err,
+               strerror(err));
+        }
+        recoverIfNeeded();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+  }
+
+  const char *tag_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<uint8_t> ring_;
+  size_t head_ = 0;
+  size_t count_ = 0;
+  int rate_;
+  int channels_;
+  int frameBytes_;
+
+  int card_;
+  int dev_;
+  bool usePreferred_;
+
+  snd_pcm_t *pcm_;
+  int fd_;
+  int fragBytes_;
+  int openedRate_;
+  int openedChannels_;
+  int formatEpoch_;
+  int openEpoch_;
+
+  std::atomic<bool> stop_;
+  std::thread thread_;
+
+  unsigned long long droppedBytes_;
+  unsigned long long underruns_;
+  unsigned long long writeErrors_;
+};
+
+/*
+ * Media/guidance audio sink channel.
+ *
+ * PCM frames are copied into the AudioOutput queue and acked immediately so
+ * the phone's flow control keeps running without being tied to the audio
+ * device's write pacing.  The Start indication selects the stream format from
+ * the configuration indices advertised in the setup response.
  */
 class AudioSink
     : public aasdk::channel::mediasink::audio::IAudioMediaSinkServiceEventHandler,
@@ -921,8 +2106,18 @@ class AudioSink
  public:
   AudioSink(boost::asio::io_service::strand &strand,
             aasdk::messenger::IMessenger::Pointer messenger,
-            aasdk::messenger::ChannelId channelId, const char *tag)
-      : strand_(strand), tag_(tag), frames_(0), bytes_(0), sessionId_(0) {
+            aasdk::messenger::ChannelId channelId, const char *tag,
+            std::vector<AudioFormat> configs)
+      : strand_(strand),
+        tag_(tag),
+        configs_(std::move(configs)),
+        frames_(0),
+        bytes_(0),
+        sessionId_(0) {
+    if (configs_.empty()) {
+      configs_.push_back(AudioFormat{48000, 2});
+    }
+    output_.reset(new AudioOutput(tag_, configs_[0]));
     service_ = std::make_shared<
         aasdk::channel::mediasink::audio::AudioMediaSinkService>(
         strand_, messenger, channelId);
@@ -958,7 +2153,9 @@ class AudioSink
     response.set_status(
         aap_protobuf::service::media::shared::message::Config::STATUS_READY);
     response.set_max_unacked(10);
-    response.add_configuration_indices(0);
+    for (size_t i = 0; i < configs_.size(); ++i) {
+      response.add_configuration_indices(static_cast<uint32_t>(i));
+    }
 
     auto promise = aasdk::channel::SendPromise::defer(strand_);
     promise->then([this]() { alog("setup response sent (READY)"); },
@@ -974,8 +2171,17 @@ class AudioSink
       const aap_protobuf::service::media::shared::message::Start &indication)
       override {
     sessionId_ = indication.session_id();
-    alog("start session %d configuration %u", (int)sessionId_,
-         (unsigned)indication.configuration_index());
+    unsigned index = indication.configuration_index();
+    AudioFormat format = configs_[0];
+    if (index < configs_.size()) {
+      format = configs_[index];
+    } else {
+      alog("unknown configuration %u, falling back to 0", index);
+      index = 0;
+    }
+    output_->configure(format.rate, format.channels);
+    alog("start session %d configuration %u (%d Hz %d ch)", (int)sessionId_,
+         index, format.rate, format.channels);
     service_->receive(shared_from_this());
   }
 
@@ -1022,6 +2228,8 @@ class AudioSink
            (unsigned long long)bytes_);
     }
 
+    output_->enqueue(buffer.cdata, buffer.size);
+
     aap_protobuf::service::media::source::message::Ack ack;
     ack.set_session_id(sessionId_);
     ack.set_ack((uint32_t)frames_);
@@ -1038,6 +2246,8 @@ class AudioSink
 
   boost::asio::io_service::strand &strand_;
   const char *tag_;
+  std::vector<AudioFormat> configs_;
+  std::unique_ptr<AudioOutput> output_;
   aasdk::channel::mediasink::audio::IAudioMediaSinkService::Pointer service_;
   int frames_;
   uint64_t bytes_;
@@ -1068,6 +2278,14 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
         playbackStrand_(ioService),
         pingTimer_(ioService),
         handshakeRounds_(0) {
+  }
+
+  ~Session() { stopInput(); }
+
+  void stopInput() {
+    if (acuaTouch_) {
+      acuaTouch_->stop();
+    }
   }
 
   /* Build the stack on top of an already-resolved AOAP device handle. */
@@ -1148,13 +2366,20 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
       videoSink_ = std::make_shared<VideoSink>(videoStrand_, messenger_);
       audioSink_ = std::make_shared<AudioSink>(
           audioStrand_, messenger_,
-          aasdk::messenger::ChannelId::MEDIA_SINK_MEDIA_AUDIO, "audio");
+          aasdk::messenger::ChannelId::MEDIA_SINK_MEDIA_AUDIO, "audio",
+          std::vector<AudioFormat>{{48000, 2}});
       guidanceSink_ = std::make_shared<AudioSink>(
           guidanceStrand_, messenger_,
-          aasdk::messenger::ChannelId::MEDIA_SINK_GUIDANCE_AUDIO, "guidance");
+          aasdk::messenger::ChannelId::MEDIA_SINK_GUIDANCE_AUDIO, "guidance",
+          std::vector<AudioFormat>{{16000, 1}, {48000, 1}});
       inputSource_ = std::make_shared<InputSource>(inputStrand_, messenger_);
-      touchCommands_ = std::make_shared<TouchCommandFile>(inputStrand_, ioService_,
-                                               inputSource_);
+      if (getenv("AA_TOUCH_CMD") != nullptr) {
+        touchCommands_ = std::make_shared<TouchCommandFile>(
+            inputStrand_, ioService_, inputSource_);
+      } else {
+        acuaTouch_ = std::make_shared<AcuaTouchSource>(
+            inputStrand_, inputSource_);
+      }
       microphoneSource_ =
           std::make_shared<MicrophoneSource>(microphoneStrand_, messenger_);
       mediaPlayback_ =
@@ -1642,6 +2867,9 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     if (touchCommands_) {
       touchCommands_->start();
     }
+    if (acuaTouch_) {
+      acuaTouch_->start();
+    }
     microphoneSource_->start();
     mediaPlayback_->start();
   }
@@ -1734,6 +2962,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
   std::shared_ptr<AudioSink> guidanceSink_;
   std::shared_ptr<InputSource> inputSource_;
   std::shared_ptr<TouchCommandFile> touchCommands_;
+  std::shared_ptr<AcuaTouchSource> acuaTouch_;
   std::shared_ptr<MicrophoneSource> microphoneSource_;
   std::shared_ptr<MediaPlayback> mediaPlayback_;
 
@@ -1882,6 +3111,10 @@ int main(int argc, char **argv) {
   usbThread.join();
   logf("shutdown: usb thread joined");
 
+  if (session) {
+    session->stopInput();
+    logf("shutdown: input stopped");
+  }
   session.reset();
   logf("shutdown: session reset");
   hub.reset();

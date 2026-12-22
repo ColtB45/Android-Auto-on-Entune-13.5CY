@@ -244,12 +244,30 @@ static void shim_insertion(struct usbd_connection *c,
 		fprintf(stderr, "  [shim] insert matched existing dev "
 		        "vid=%04x pid=%04x\n", dev->inst.ident.vendor,
 		        dev->inst.ident.device);
-	if (dev == NULL && ctx->ndevices < SHIM_MAX_DEVICES) {
-		dev = (struct libusb_device *)calloc(1, sizeof(*dev));
-		if (dev != NULL) {
-			dev->refcount = 1;
-			dev->inst = *inst;
-			ctx->devices[ctx->ndevices++] = dev;
+	/* Recycle a retired device slot when its last handle/transfer is gone,
+	 * so repeated unplug/replug cycles cannot exhaust the fixed table. */
+	if (dev == NULL) {
+		int slot = -1;
+		for (i = 0; i < ctx->ndevices; i++) {
+			struct libusb_device *old = ctx->devices[i];
+			if (old != NULL && old->removed && old->open_count == 0 &&
+			    old->refcount <= 1 && old->udev == NULL) {
+				slot = i;
+				break;
+			}
+		}
+		if (slot < 0 && ctx->ndevices < SHIM_MAX_DEVICES)
+			slot = ctx->ndevices++;
+		if (slot >= 0) {
+			free(ctx->devices[slot]);
+			dev = (struct libusb_device *)calloc(1, sizeof(*dev));
+			if (dev != NULL) {
+				dev->refcount = 1;
+				dev->inst = *inst;
+				ctx->devices[slot] = dev;
+			} else {
+				ctx->devices[slot] = NULL;
+			}
 		}
 	}
 	if (dev == NULL) {
@@ -931,6 +949,18 @@ void libusb_unref_device(libusb_device *dev)
 	if (dev->refcount > 0)
 		dev->refcount--;
 	pthread_mutex_unlock(&g_lock);
+}
+
+int libusb_device_is_removed(libusb_device *dev)
+{
+	int removed;
+
+	if (dev == NULL)
+		return 1;
+	pthread_mutex_lock(&g_lock);
+	removed = dev->removed ? 1 : 0;
+	pthread_mutex_unlock(&g_lock);
+	return removed;
 }
 
 uint8_t libusb_get_bus_number(libusb_device *dev)

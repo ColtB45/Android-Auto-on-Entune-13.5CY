@@ -250,6 +250,7 @@ int libusb_set_interface_alt_setting(libusb_device_handle *dev_handle,
                                       int interface_number, int alternate_setting);
 int libusb_clear_halt(libusb_device_handle *dev_handle, unsigned char endpoint);
 int libusb_reset_device(libusb_device_handle *dev_handle);
+int libusb_device_is_removed(libusb_device *dev);
 
 /* ------------------------------------------------------------------ */
 /* transfers                                                          */

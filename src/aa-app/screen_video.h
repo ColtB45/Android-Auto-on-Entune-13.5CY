@@ -64,6 +64,12 @@ class ScreenVideo {
   int picWidth_;
   int picHeight_;
   bool headerDone_;
+  bool profile_;
+  uint64_t decodeNs_;
+  uint64_t presentNs_;
+  uint64_t convertNs_;
+  uint64_t postNs_;
+  int profileFrames_;
 
   /* Bytes handed to libavc but not consumed yet.  libavc decodes whole
    * access units, so a partial frame has to be carried to the next feed. */

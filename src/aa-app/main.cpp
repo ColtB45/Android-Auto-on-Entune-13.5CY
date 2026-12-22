@@ -156,6 +156,32 @@ void logf(const char *fmt, ...) {
   pthread_mutex_unlock(&mutex);
 }
 
+/* Per-frame/ping/touch diagnostics are noisy and cause an eMMC write every
+ * line.  Keep lifecycle and error logging always on; verbose telemetry is
+ * opt-in with AA_VERBOSE=1. */
+bool verboseLogging() {
+  static const bool enabled = getenv("AA_VERBOSE") != nullptr;
+  return enabled;
+}
+
+void vlogf(const char *fmt, ...) {
+  if (!verboseLogging()) {
+    return;
+  }
+  static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  char buffer[1024];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(buffer, sizeof(buffer), fmt, ap);
+  va_end(ap);
+
+  pthread_mutex_lock(&mutex);
+  fprintf(stderr, "[aa] %s\n", buffer);
+  fflush(stderr);
+  pthread_mutex_unlock(&mutex);
+}
+
 /* Target panel: 800x480 WVGA, capacitive touch. */
 constexpr int kDisplayWidth = 800;
 constexpr int kDisplayHeight = 480;
@@ -346,8 +372,8 @@ class VideoSink
     ++frames_;
 
     if (frames_ <= 60 || frames_ % 100 == 0) {
-      logf("video: frame %d ts %llu size %zu", frames_,
-           (unsigned long long)timestamp, buffer.size);
+      vlogf("video: frame %d ts %llu size %zu", frames_,
+            (unsigned long long)timestamp, buffer.size);
     }
 
     writeFrame(buffer);
@@ -566,7 +592,7 @@ class InputSource
     ++touchReports_;
     if (action != 2 || touchReports_ <= 3 ||
         (touchReports_ % 50) == 0) {
-      logf("input: touch (%d,%d) action %d", x, y, action);
+      vlogf("input: touch (%d,%d) action %d", x, y, action);
     }
 
     auto promise = aasdk::channel::SendPromise::defer(strand_);
@@ -1855,7 +1881,6 @@ class AudioOutput {
         underruns_(0),
         writeErrors_(0) {
     parseDevice();
-    ring_.resize(kRingBytes);
     thread_ = std::thread([this]() { writerLoop(); });
   }
 
@@ -1901,6 +1926,9 @@ class AudioOutput {
     unsigned long long droppedTotal = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (ring_.empty()) {
+        ring_.resize(kRingBytes);
+      }
       const size_t fb = frameBytes_ > 0 ? static_cast<size_t>(frameBytes_) : 2;
       size_t usable = bytes - (bytes % fb);
       if (usable == 0) {
@@ -1946,7 +1974,7 @@ class AudioOutput {
   }
 
  private:
-  static constexpr size_t kRingBytes = 1u << 20;  /* ~5 s at 48 kHz stereo */
+  static constexpr size_t kRingBytes = 256u << 10; /* ~1.3 s at 48 kHz stereo */
 
   void parseDevice() {
     const char *env = getenv("AA_AUDIO_DEVICE");
@@ -2411,7 +2439,7 @@ class AudioSink
     ++frames_;
     bytes_ += buffer.size;
 
-    if (frames_ <= 5 || frames_ % 500 == 0) {
+    if (verboseLogging() && (frames_ <= 5 || frames_ % 500 == 0)) {
       alog("frame %d size %zu total %llu", frames_, buffer.size,
            (unsigned long long)bytes_);
     }
@@ -2765,8 +2793,9 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
 
     logf("replying with %d channels", response.channels_size());
 
-    /* Offline cross-check against the Desktop Head Unit reference. */
-    {
+    /* Offline cross-check against the Desktop Head Unit reference.  Only
+     * do the disk write/hex formatting when explicitly debugging. */
+    if (verboseLogging() || getenv("AA_DUMP_SDP") != nullptr) {
       std::string serialized;
       if (response.SerializeToString(&serialized)) {
         FILE *f = fopen("/map/sd.bin", "wb");
@@ -2784,7 +2813,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
           hex.push_back(kDigits[c >> 4]);
           hex.push_back(kDigits[c & 0x0f]);
         }
-        logf("sdp hex: %s", hex.c_str());
+        vlogf("sdp hex: %s", hex.c_str());
       }
     }
 
@@ -2900,7 +2929,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
   void onPingResponse(
       const aap_protobuf::service::control::message::PingResponse &response)
       override {
-    logf("ping response %lld", (long long)response.timestamp());
+    vlogf("ping response %lld", (long long)response.timestamp());
     controlChannel_->receive(shared_from_this());
   }
 

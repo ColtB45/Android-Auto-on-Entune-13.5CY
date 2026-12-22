@@ -3,7 +3,7 @@
  *
  * Pipeline:
  *
- *   AA media frames (Annex-B)  ->  AOSP libavc (NEON, 2 cores)
+ *   AA media frames (Annex-B)  ->  AOSP libavc (NEON, 1 core default)
  *       -> planar YUV420P
  *       -> software YUV -> RGBA8888 (the display pipeline only accepts
  *          packed RGB: graphics.conf lists rgba8888 rgbx8888 rgba5551
@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* libavc's headers depend on this order: the typedefs must come first. */
 extern "C" {
@@ -42,9 +43,29 @@ namespace {
 /* Entune's HMI layer is above 100000; stay well clear of it. */
 const int kZOrder = 1000000;
 
-/* Both Cortex-A15 cores: libavc parallelises reconstruction and
- * deblocking within the current frame, so this adds no frame latency. */
-const UWORD32 kNumCores = 2;
+/* The DRA74x has two Cortex-A15 cores, but libavc's second-core decode
+ * adds thread/synchronisation overhead.  Single-core decode still holds
+ * 800x480@30 with ample headroom and uses less CPU, memory and second-core
+ * bandwidth, leaving the other core to the head unit's native services.
+ * AA_VIDEO_CORES=2 restores two-core decode for extra latency headroom. */
+UWORD32 numCores() {
+  static const UWORD32 cores = []() -> UWORD32 {
+    const char *env = getenv("AA_VIDEO_CORES");
+    if (env != nullptr) {
+      int n = atoi(env);
+      if (n >= 1 && n <= 2) {
+        return (UWORD32)n;
+      }
+    }
+    return 1;
+  }();
+  return cores;
+}
+
+bool verboseLogv() {
+  static const bool enabled = getenv("AA_VERBOSE") != nullptr;
+  return enabled;
+}
 
 void logv(const char *fmt, ...) {
   va_list ap;
@@ -54,6 +75,12 @@ void logv(const char *fmt, ...) {
   fputc('\n', stderr);
   va_end(ap);
   fflush(stderr);
+}
+
+uint64_t nowNs() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 inline uint8_t clamp8(int v) {
@@ -82,88 +109,88 @@ inline uint32_t yuvToWord(int y, int u, int v) {
  * The QNX Screen window buffers are uncached, and the old scalar loop did
  * three byte stores plus an integer division per pixel: 86 ms/frame measured
  * on the unit, which capped the app at ~11 fps and let the phone queue up to
- * max_unacked frames (~2.6 s of touch-to-display lag).  This NEON version
- * does the same BT.601 math for 8 pixels at a time and writes packed 32-bit
- * words (and therefore 16-byte NEON stores) straight into the framebuffer.
+ * max_unacked frames (~2.6 s of touch-to-display lag).
+ *
+ * This version uses 16-bit Q15 fixed-point arithmetic across eight pixels
+ * per vector.  The BT.601 coefficients are scaled by 256; coefficients that
+ * exceed signed Q15 are split into (2*x + qrdmulh(x, coeff-65536)) to keep
+ * the whole colour transform in 16-bit lanes.  Independent rounding of the
+ * terms can differ from the scalar reference by at most 1 LSB, which is
+ * below panel/eye resolution.  Writes remain packed 32-bit B,G,R,A words.
  */
+struct YuvConstants {
+  int16x8_t off16;
+  int16x8_t off128;
+  int16x8_t zero;
+  int16x8_t max255;
+  int16x8_t k298;    /* signed -27392 == 298*128 - 65536 */
+  int16x8_t k409v;   /* signed -13184 == 409*128 - 65536 */
+  int16x8_t km100d;  /* -100*128 */
+  int16x8_t km208v;  /* -208*128 */
+  int16x8_t k516d;   /* 516*128 - 65536 == 512 */
+  uint16x8_t alpha;
+};
+
+static inline void convert8Neon(const uint8x8_t y8, const uint8x8_t u8,
+                                const uint8x8_t v8, uint32_t *dst,
+                                const YuvConstants &k) {
+  int16x8_t c = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), k.off16);
+  int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), k.off128);
+  int16x8_t e = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), k.off128);
+
+  /* y = round(298*c/256), etc. */
+  int16x8_t yterm = vaddq_s16(vqrdmulhq_s16(c, k.k298),
+                              vshlq_n_s16(c, 1));
+  int16x8_t rterm = vaddq_s16(vqrdmulhq_s16(e, k.k409v),
+                              vshlq_n_s16(e, 1));
+  int16x8_t gd = vqrdmulhq_s16(d, k.km100d);
+  int16x8_t ge = vqrdmulhq_s16(e, k.km208v);
+  int16x8_t bterm = vaddq_s16(vqrdmulhq_s16(d, k.k516d),
+                              vshlq_n_s16(d, 1));
+
+  int16x8_t r = vminq_s16(vmaxq_s16(vaddq_s16(yterm, rterm), k.zero),
+                          k.max255);
+  int16x8_t g = vminq_s16(
+      vmaxq_s16(vaddq_s16(vaddq_s16(yterm, gd), ge), k.zero), k.max255);
+  int16x8_t b = vminq_s16(vmaxq_s16(vaddq_s16(yterm, bterm), k.zero),
+                          k.max255);
+
+  uint8x8_t r8 = vqmovun_s16(r);
+  uint8x8_t g8 = vqmovun_s16(g);
+  uint8x8_t b8 = vqmovun_s16(b);
+
+  uint16x8_t bg = vorrq_u16(vmovl_u8(b8), vshlq_n_u16(vmovl_u8(g8), 8));
+  uint16x8_t ra = vorrq_u16(vmovl_u8(r8), k.alpha);
+  uint16x8x2_t z = vzipq_u16(bg, ra);
+  vst1q_u32(dst, vreinterpretq_u32_u16(z.val[0]));
+  vst1q_u32(dst + 4, vreinterpretq_u32_u16(z.val[1]));
+}
+
 void convertRowNeon(const uint8_t *yrow, const uint8_t *urow,
                     const uint8_t *vrow, uint8_t *drow, int width) {
-  const int16x4_t k298 = vdup_n_s16(298);
-  const int16x4_t km100 = vdup_n_s16(-100);
-  const int16x4_t km208 = vdup_n_s16(-208);
-  const int16x4_t k409 = vdup_n_s16(409);
-  const int16x4_t k516 = vdup_n_s16(516);
-  const int32x4_t round = vdupq_n_s32(128);
-  const int32x4_t zero = vdupq_n_s32(0);
-  const int32x4_t max255 = vdupq_n_s32(255);
-  const int16x8_t off16 = vdupq_n_s16(16);
-  const int16x8_t off128 = vdupq_n_s16(128);
-  const uint16x8_t alpha = vdupq_n_u16(0xff00);
+  YuvConstants k;
+  k.off16 = vdupq_n_s16(16);
+  k.off128 = vdupq_n_s16(128);
+  k.zero = vdupq_n_s16(0);
+  k.max255 = vdupq_n_s16(255);
+  k.k298 = vdupq_n_s16(-27392);
+  k.k409v = vdupq_n_s16(-13184);
+  k.km100d = vdupq_n_s16(-12800);
+  k.km208v = vdupq_n_s16(-26624);
+  k.k516d = vdupq_n_s16(512);
+  k.alpha = vdupq_n_u16(0xff00);
   uint32_t *dst = (uint32_t *)drow;
 
   int x = 0;
-  for (; x + 8 <= width; x += 8) {
-    uint8x8_t y8 = vld1_u8(yrow + x);
-
-    /* Load 4 chroma bytes and duplicate them to one sample per pixel. */
-    uint32_t u4;
-    uint32_t v4;
-    memcpy(&u4, urow + (x >> 1), sizeof(u4));
-    memcpy(&v4, vrow + (x >> 1), sizeof(v4));
-    uint8x8_t u8 = vreinterpret_u8_u32(vdup_n_u32(u4));
-    uint8x8_t v8 = vreinterpret_u8_u32(vdup_n_u32(v4));
-    uint8x8_t uu = vzip_u8(u8, u8).val[0];
-    uint8x8_t vv = vzip_u8(v8, v8).val[0];
-
-    int16x8_t c = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), off16);
-    int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uu)), off128);
-    int16x8_t e = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vv)), off128);
-
-    int16x4_t c0 = vget_low_s16(c);
-    int16x4_t d0 = vget_low_s16(d);
-    int16x4_t e0 = vget_low_s16(e);
-    int16x4_t c1 = vget_high_s16(c);
-    int16x4_t d1 = vget_high_s16(d);
-    int16x4_t e1 = vget_high_s16(e);
-
-    int32x4_t r0 = vmull_s16(c0, k298);
-    r0 = vmlal_s16(r0, e0, k409);
-    r0 = vshrq_n_s32(vaddq_s32(r0, round), 8);
-    int32x4_t g0 = vmull_s16(c0, k298);
-    g0 = vmlal_s16(g0, d0, km100);
-    g0 = vmlal_s16(g0, e0, km208);
-    g0 = vshrq_n_s32(vaddq_s32(g0, round), 8);
-    int32x4_t b0 = vmull_s16(c0, k298);
-    b0 = vmlal_s16(b0, d0, k516);
-    b0 = vshrq_n_s32(vaddq_s32(b0, round), 8);
-
-    int32x4_t r1 = vmull_s16(c1, k298);
-    r1 = vmlal_s16(r1, e1, k409);
-    r1 = vshrq_n_s32(vaddq_s32(r1, round), 8);
-    int32x4_t g1 = vmull_s16(c1, k298);
-    g1 = vmlal_s16(g1, d1, km100);
-    g1 = vmlal_s16(g1, e1, km208);
-    g1 = vshrq_n_s32(vaddq_s32(g1, round), 8);
-    int32x4_t b1 = vmull_s16(c1, k298);
-    b1 = vmlal_s16(b1, d1, k516);
-    b1 = vshrq_n_s32(vaddq_s32(b1, round), 8);
-
-    r0 = vminq_s32(vmaxq_s32(r0, zero), max255);
-    g0 = vminq_s32(vmaxq_s32(g0, zero), max255);
-    b0 = vminq_s32(vmaxq_s32(b0, zero), max255);
-    r1 = vminq_s32(vmaxq_s32(r1, zero), max255);
-    g1 = vminq_s32(vmaxq_s32(g1, zero), max255);
-    b1 = vminq_s32(vmaxq_s32(b1, zero), max255);
-
-    uint16x8_t r16 = vcombine_u16(vqmovun_s32(r0), vqmovun_s32(r1));
-    uint16x8_t g16 = vcombine_u16(vqmovun_s32(g0), vqmovun_s32(g1));
-    uint16x8_t b16 = vcombine_u16(vqmovun_s32(b0), vqmovun_s32(b1));
-
-    uint16x8_t bg = vorrq_u16(b16, vshlq_n_u16(g16, 8));
-    uint16x8_t ra = vorrq_u16(r16, alpha);
-    uint16x8x2_t z = vzipq_u16(bg, ra);
-    vst1q_u32(dst + x, vreinterpretq_u32_u16(z.val[0]));
-    vst1q_u32(dst + x + 4, vreinterpretq_u32_u16(z.val[1]));
+  for (; x + 16 <= width; x += 16) {
+    /* One 8-byte U/V load supplies 16 pixels (4:2:0, 2:1 horizontally). */
+    uint8x8_t u8 = vld1_u8(urow + (x >> 1));
+    uint8x8_t v8 = vld1_u8(vrow + (x >> 1));
+    uint8x8x2_t uz = vzip_u8(u8, u8);
+    uint8x8x2_t vz = vzip_u8(v8, v8);
+    convert8Neon(vld1_u8(yrow + x), uz.val[0], vz.val[0], dst + x, k);
+    convert8Neon(vld1_u8(yrow + x + 8), uz.val[1], vz.val[1], dst + x + 8,
+                 k);
   }
 
   for (; x < width; ++x) {
@@ -201,6 +228,12 @@ ScreenVideo::ScreenVideo()
       picWidth_(0),
       picHeight_(0),
       headerDone_(false),
+      profile_(getenv("AA_PROFILE") != nullptr),
+      decodeNs_(0),
+      presentNs_(0),
+      convertNs_(0),
+      postNs_(0),
+      profileFrames_(0),
       width_(0),
       height_(0),
       frames_(0),
@@ -239,7 +272,7 @@ bool ScreenVideo::init(int width, int height) {
   }
 
   logv("ready: %dx%d, zorder %d, %d buffers, %u cores", width_, height_,
-       kZOrder, bufferCount_, (unsigned)kNumCores);
+       kZOrder, bufferCount_, (unsigned)numCores());
   return true;
 }
 
@@ -279,12 +312,12 @@ bool ScreenVideo::startDecoder() {
   coresIp.e_cmd = IVD_CMD_VIDEO_CTL;
   coresIp.e_sub_cmd =
       (IVD_CONTROL_API_COMMAND_TYPE_T)IH264D_CMD_CTL_SET_NUM_CORES;
-  coresIp.u4_num_cores = kNumCores;
+  coresIp.u4_num_cores = numCores();
   coresIp.u4_size = sizeof(coresIp);
   coresOp.u4_size = sizeof(coresOp);
   ret = ih264d_api_function(dec, (void *)&coresIp, (void *)&coresOp);
   if (ret != IV_SUCCESS) {
-    logv("set_num_cores(%u) failed: ret %d err 0x%x", (unsigned)kNumCores,
+    logv("set_num_cores(%u) failed: ret %d err 0x%x", (unsigned)numCores(),
          ret, coresOp.u4_error_code);
     /* Not fatal: libavc falls back to a single core. */
   }
@@ -503,8 +536,10 @@ void ScreenVideo::decodePending() {
     }
     decOp.s_ivd_video_decode_op_t.u4_size = sizeof(ih264d_video_decode_op_t);
 
+    uint64_t t0 = profile_ ? nowNs() : 0;
     IV_API_CALL_STATUS_T ret =
         ih264d_api_function(dec, (void *)&decIp, (void *)&decOp);
+    uint64_t t1 = profile_ ? nowNs() : 0;
 
     UWORD32 consumed = decOp.s_ivd_video_decode_op_t.u4_num_bytes_consumed;
 
@@ -513,6 +548,23 @@ void ScreenVideo::decodePending() {
       present((const uint8_t *)b->pv_y_buf, (const uint8_t *)b->pv_u_buf,
               (const uint8_t *)b->pv_v_buf, (int)b->u4_y_strd,
               (int)b->u4_u_strd, (int)b->u4_y_wd, (int)b->u4_y_ht);
+    }
+
+    if (profile_) {
+      uint64_t t2 = nowNs();
+      decodeNs_ += t1 - t0;
+      presentNs_ += t2 - t1;
+      ++profileFrames_;
+      if (profileFrames_ >= 100) {
+        logv("profile: decode %.2f ms, present %.2f ms "
+             "(convert %.2f, post %.2f) (n=%d)",
+             (double)decodeNs_ / 1e6 / profileFrames_,
+             (double)presentNs_ / 1e6 / profileFrames_,
+             (double)convertNs_ / 1e6 / profileFrames_,
+             (double)postNs_ / 1e6 / profileFrames_, profileFrames_);
+        decodeNs_ = presentNs_ = convertNs_ = postNs_ = 0;
+        profileFrames_ = 0;
+      }
     }
 
     if (consumed == 0) break;
@@ -549,6 +601,7 @@ void ScreenVideo::present(const uint8_t *y, const uint8_t *u, const uint8_t *v,
    */
   const bool aligned = ((uintptr_t)dst & 15) == 0 && (stride & 15) == 0 &&
                        ((uintptr_t)dst & 3) == 0;
+  uint64_t p0 = profile_ ? nowNs() : 0;
   if (w == width_ && h == height_ && (width_ & 7) == 0 && aligned &&
       yStride >= w && uStride >= (w >> 1)) {
     for (int dy = 0; dy < height_; ++dy) {
@@ -600,10 +653,16 @@ void ScreenVideo::present(const uint8_t *y, const uint8_t *u, const uint8_t *v,
     }
   }
 
+  uint64_t p1 = profile_ ? nowNs() : 0;
   int rect[4] = {0, 0, width_, height_};
   errno = 0;
   const int rc = screen_post_window((screen_window_t)window_, buffers_[idx], 1,
                                      rect, 0);
+  if (profile_) {
+    uint64_t p2 = nowNs();
+    convertNs_ += p1 - p0;
+    postNs_ += p2 - p1;
+  }
   if (rc != 0) {
     if (frames_ < 3) logv("post_window failed: errno %d", errno);
     return;
@@ -611,7 +670,7 @@ void ScreenVideo::present(const uint8_t *y, const uint8_t *u, const uint8_t *v,
 
   bufferIndex_ = (idx + 1) % bufferCount_;
   ++frames_;
-  if (frames_ == 1 || frames_ % 100 == 0) {
+  if (frames_ == 1 || (verboseLogv() && frames_ % 100 == 0)) {
     logv("frame %d posted (%dx%d)", frames_, w, h);
   }
 }

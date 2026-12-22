@@ -49,3 +49,34 @@ by the probe re-running the handshake every time the phone falls back to
 `4ee1` (it drops accessory mode when no TLS session follows).  The
 `Ignore` rules are a safety measure; the real app avoids the cycling by
 completing the TLS handshake and keeping the accessory session open.
+## `aasdk-usb-reconnect.patch`
+
+Applies to `third_party/aasdk`.
+
+Fixes aasdk USB handling across phone unplug/replug cycles:
+
+- `USBWrapper::hotplugRegisterCallback()` stored the callback handle through
+  a pointer to a stack local, so re-registering the hotplug watcher after a
+  session teardown could deregister a stale/invalid handle. The handle is
+  now allocated on the heap and owned by `HotplugCallbackHandle`.
+- `AOAPDevice` kept a raw pointer to an interface descriptor owned by the
+  caller's config descriptor; teardown could release the interface after
+  that descriptor was gone. It now keeps `interfaceNumber_` by value.
+
+```sh
+cd third_party/aasdk
+patch -p1 < ../../Android-Auto-on-Entune-13.5CY/scripts/patches/aasdk-usb-reconnect.patch
+```
+
+## `aasdk-timestamp-unaligned-load.patch`
+
+Applies to `third_party/aasdk`.
+
+`Timestamp` loaded an 8-byte timestamp via `reinterpret_cast` from an
+arbitrary offset in a decrypted AA frame, which compiles to unaligned
+`LDRD` on ARMv7 and can raise `SIGBUS`. Replaced with `memcpy`.
+
+```sh
+cd third_party/aasdk
+patch -p1 < ../../Android-Auto-on-Entune-13.5CY/scripts/patches/aasdk-timestamp-unaligned-load.patch
+```

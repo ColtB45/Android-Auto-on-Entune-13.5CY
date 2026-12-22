@@ -1,0 +1,29 @@
+diff --git a/src/Messenger/Timestamp.cpp b/src/Messenger/Timestamp.cpp
+index 211139d..5305106 100644
+--- a/src/Messenger/Timestamp.cpp
++++ b/src/Messenger/Timestamp.cpp
+@@ -15,6 +15,8 @@
+ // You should have received a copy of the GNU General Public License
+ // along with aasdk. If not, see <http://www.gnu.org/licenses/>.
+ 
++#include <cstring>
++
+ #include <boost/endian/conversion.hpp>
+ #include <aasdk/Messenger/Timestamp.hpp>
+ 
+@@ -27,7 +29,14 @@ namespace aasdk::messenger {
+   }
+ 
+   Timestamp::Timestamp(const common::DataConstBuffer &buffer) {
+-    const ValueType &timestampBig = reinterpret_cast<const ValueType &>(buffer.cdata[0]);
++    /*
++     * The timestamp sits at an arbitrary offset inside a decrypted frame
++     * payload, so it is not guaranteed to be 8-byte aligned.  A
++     * reinterpret_cast here makes GCC emit LDRD on ARMv7-A, which raises
++     * SIGBUS on an unaligned address; memcpy is the portable load.
++     */
++    ValueType timestampBig;
++    std::memcpy(&timestampBig, buffer.cdata, sizeof(timestampBig));
+     stamp_ = boost::endian::big_to_native(timestampBig);
+   }
+ 

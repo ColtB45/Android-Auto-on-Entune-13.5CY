@@ -1,0 +1,78 @@
+diff --git a/include/aasdk/USB/AOAPDevice.hpp b/include/aasdk/USB/AOAPDevice.hpp
+index 59ca051..b9f21c6 100644
+--- a/include/aasdk/USB/AOAPDevice.hpp
++++ b/include/aasdk/USB/AOAPDevice.hpp
+@@ -50,7 +50,7 @@ namespace aasdk {
+ 
+       IUSBWrapper &usbWrapper_;
+       DeviceHandle handle_;
+-      const libusb_interface_descriptor *interfaceDescriptor_;
++      uint8_t interfaceNumber_;
+       IUSBEndpoint::Pointer inEndpoint_;
+       IUSBEndpoint::Pointer outEndpoint_;
+ 
+diff --git a/src/USB/AOAPDevice.cpp b/src/USB/AOAPDevice.cpp
+index c169ab1..0ee622b 100644
+--- a/src/USB/AOAPDevice.cpp
++++ b/src/USB/AOAPDevice.cpp
+@@ -26,24 +26,25 @@ namespace aasdk {
+ 
+     AOAPDevice::AOAPDevice(IUSBWrapper &usbWrapper, boost::asio::io_service &ioService, DeviceHandle handle,
+                            const libusb_interface_descriptor *interfaceDescriptor)
+-        : usbWrapper_(usbWrapper), handle_(std::move(handle)), interfaceDescriptor_(interfaceDescriptor) {
++        : usbWrapper_(usbWrapper), handle_(std::move(handle)),
++          interfaceNumber_(interfaceDescriptor->bInterfaceNumber) {
+       if ((interfaceDescriptor->endpoint[0].bEndpointAddress & LIBUSB_ENDPOINT_DIR_MASK) == LIBUSB_ENDPOINT_IN) {
+         inEndpoint_ = std::make_shared<USBEndpoint>(usbWrapper_, ioService, handle_,
+-                                                    interfaceDescriptor_->endpoint[0].bEndpointAddress);
++                                                    interfaceDescriptor->endpoint[0].bEndpointAddress);
+         outEndpoint_ = std::make_shared<USBEndpoint>(usbWrapper_, ioService, handle_,
+-                                                     interfaceDescriptor_->endpoint[1].bEndpointAddress);
++                                                     interfaceDescriptor->endpoint[1].bEndpointAddress);
+       } else {
+         inEndpoint_ = std::make_shared<USBEndpoint>(usbWrapper_, ioService, handle_,
+-                                                    interfaceDescriptor_->endpoint[1].bEndpointAddress);
++                                                    interfaceDescriptor->endpoint[1].bEndpointAddress);
+         outEndpoint_ = std::make_shared<USBEndpoint>(usbWrapper_, ioService, handle_,
+-                                                     interfaceDescriptor_->endpoint[0].bEndpointAddress);
++                                                     interfaceDescriptor->endpoint[0].bEndpointAddress);
+       }
+     }
+ 
+     AOAPDevice::~AOAPDevice() {
+       inEndpoint_->cancelTransfers();
+       outEndpoint_->cancelTransfers();
+-      usbWrapper_.releaseInterface(handle_, interfaceDescriptor_->bInterfaceNumber);
++      usbWrapper_.releaseInterface(handle_, interfaceNumber_);
+     }
+ 
+     IUSBEndpoint &AOAPDevice::getInEndpoint() {
+diff --git a/src/USB/USBWrapper.cpp b/src/USB/USBWrapper.cpp
+index 4695722..18fa073 100644
+--- a/src/USB/USBWrapper.cpp
++++ b/src/USB/USBWrapper.cpp
+@@ -135,14 +135,18 @@ namespace aasdk {
+     USBWrapper::hotplugRegisterCallback(libusb_hotplug_event events, libusb_hotplug_flag flags, int vendor_id,
+                                         int product_id, int dev_class,
+                                         libusb_hotplug_callback_fn cb_fn, void *user_data) {
+-      libusb_hotplug_callback_handle raw_handle;
+-      libusb_hotplug_register_callback(usbContext_, events, flags, vendor_id, product_id, dev_class, cb_fn, user_data,
+-                                       &raw_handle);
++      libusb_hotplug_callback_handle raw_handle = 0;
++      int result = libusb_hotplug_register_callback(usbContext_, events, flags, vendor_id, product_id, dev_class,
++                                                    cb_fn, user_data, &raw_handle);
++      if (result != LIBUSB_SUCCESS) {
++        return HotplugCallbackHandle();
++      }
+ 
+-      HotplugCallbackHandle handle(&raw_handle, [this](auto raw_handle) {
+-        libusb_hotplug_deregister_callback(usbContext_, *raw_handle);
++      auto *stored = new libusb_hotplug_callback_handle(raw_handle);
++      return HotplugCallbackHandle(stored, [this](libusb_hotplug_callback_handle *handle) {
++        libusb_hotplug_deregister_callback(usbContext_, *handle);
++        delete handle;
+       });
+-      return handle;
+     }
+ 
+     libusb_transfer *USBWrapper::allocTransfer(int iso_packets) {

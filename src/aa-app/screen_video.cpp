@@ -18,6 +18,7 @@
 #include "screen_video.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,7 @@ extern "C" {
 #include "ih264d.h"
 }
 
+#include <arm_neon.h>
 #include <screen/screen.h>
 
 namespace aa {
@@ -58,6 +60,115 @@ inline uint8_t clamp8(int v) {
   if (v < 0) return 0;
   if (v > 255) return 255;
   return (uint8_t)v;
+}
+
+/* BT.601 limited-range YUV -> the packed B,G,R,A word the panel scans out.
+ * Kept scalar for the scaling/tail paths and as the reference for the NEON
+ * fast path (which produces the exact same bytes). */
+inline uint32_t yuvToWord(int y, int u, int v) {
+  const int c = y - 16;
+  const int d = u - 128;
+  const int e = v - 128;
+  const int r = (298 * c + 409 * e + 128) >> 8;
+  const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+  const int b = (298 * c + 516 * d + 128) >> 8;
+  return (uint32_t)clamp8(b) | ((uint32_t)clamp8(g) << 8) |
+         ((uint32_t)clamp8(r) << 16) | 0xff000000u;
+}
+
+/*
+ * 1:1 row conversion (the normal 800x480 AA stream).
+ *
+ * The QNX Screen window buffers are uncached, and the old scalar loop did
+ * three byte stores plus an integer division per pixel: 86 ms/frame measured
+ * on the unit, which capped the app at ~11 fps and let the phone queue up to
+ * max_unacked frames (~2.6 s of touch-to-display lag).  This NEON version
+ * does the same BT.601 math for 8 pixels at a time and writes packed 32-bit
+ * words (and therefore 16-byte NEON stores) straight into the framebuffer.
+ */
+void convertRowNeon(const uint8_t *yrow, const uint8_t *urow,
+                    const uint8_t *vrow, uint8_t *drow, int width) {
+  const int16x4_t k298 = vdup_n_s16(298);
+  const int16x4_t km100 = vdup_n_s16(-100);
+  const int16x4_t km208 = vdup_n_s16(-208);
+  const int16x4_t k409 = vdup_n_s16(409);
+  const int16x4_t k516 = vdup_n_s16(516);
+  const int32x4_t round = vdupq_n_s32(128);
+  const int32x4_t zero = vdupq_n_s32(0);
+  const int32x4_t max255 = vdupq_n_s32(255);
+  const int16x8_t off16 = vdupq_n_s16(16);
+  const int16x8_t off128 = vdupq_n_s16(128);
+  const uint16x8_t alpha = vdupq_n_u16(0xff00);
+  uint32_t *dst = (uint32_t *)drow;
+
+  int x = 0;
+  for (; x + 8 <= width; x += 8) {
+    uint8x8_t y8 = vld1_u8(yrow + x);
+
+    /* Load 4 chroma bytes and duplicate them to one sample per pixel. */
+    uint32_t u4;
+    uint32_t v4;
+    memcpy(&u4, urow + (x >> 1), sizeof(u4));
+    memcpy(&v4, vrow + (x >> 1), sizeof(v4));
+    uint8x8_t u8 = vreinterpret_u8_u32(vdup_n_u32(u4));
+    uint8x8_t v8 = vreinterpret_u8_u32(vdup_n_u32(v4));
+    uint8x8_t uu = vzip_u8(u8, u8).val[0];
+    uint8x8_t vv = vzip_u8(v8, v8).val[0];
+
+    int16x8_t c = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y8)), off16);
+    int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(uu)), off128);
+    int16x8_t e = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vv)), off128);
+
+    int16x4_t c0 = vget_low_s16(c);
+    int16x4_t d0 = vget_low_s16(d);
+    int16x4_t e0 = vget_low_s16(e);
+    int16x4_t c1 = vget_high_s16(c);
+    int16x4_t d1 = vget_high_s16(d);
+    int16x4_t e1 = vget_high_s16(e);
+
+    int32x4_t r0 = vmull_s16(c0, k298);
+    r0 = vmlal_s16(r0, e0, k409);
+    r0 = vshrq_n_s32(vaddq_s32(r0, round), 8);
+    int32x4_t g0 = vmull_s16(c0, k298);
+    g0 = vmlal_s16(g0, d0, km100);
+    g0 = vmlal_s16(g0, e0, km208);
+    g0 = vshrq_n_s32(vaddq_s32(g0, round), 8);
+    int32x4_t b0 = vmull_s16(c0, k298);
+    b0 = vmlal_s16(b0, d0, k516);
+    b0 = vshrq_n_s32(vaddq_s32(b0, round), 8);
+
+    int32x4_t r1 = vmull_s16(c1, k298);
+    r1 = vmlal_s16(r1, e1, k409);
+    r1 = vshrq_n_s32(vaddq_s32(r1, round), 8);
+    int32x4_t g1 = vmull_s16(c1, k298);
+    g1 = vmlal_s16(g1, d1, km100);
+    g1 = vmlal_s16(g1, e1, km208);
+    g1 = vshrq_n_s32(vaddq_s32(g1, round), 8);
+    int32x4_t b1 = vmull_s16(c1, k298);
+    b1 = vmlal_s16(b1, d1, k516);
+    b1 = vshrq_n_s32(vaddq_s32(b1, round), 8);
+
+    r0 = vminq_s32(vmaxq_s32(r0, zero), max255);
+    g0 = vminq_s32(vmaxq_s32(g0, zero), max255);
+    b0 = vminq_s32(vmaxq_s32(b0, zero), max255);
+    r1 = vminq_s32(vmaxq_s32(r1, zero), max255);
+    g1 = vminq_s32(vmaxq_s32(g1, zero), max255);
+    b1 = vminq_s32(vmaxq_s32(b1, zero), max255);
+
+    uint16x8_t r16 = vcombine_u16(vqmovun_s32(r0), vqmovun_s32(r1));
+    uint16x8_t g16 = vcombine_u16(vqmovun_s32(g0), vqmovun_s32(g1));
+    uint16x8_t b16 = vcombine_u16(vqmovun_s32(b0), vqmovun_s32(b1));
+
+    uint16x8_t bg = vorrq_u16(b16, vshlq_n_u16(g16, 8));
+    uint16x8_t ra = vorrq_u16(r16, alpha);
+    uint16x8x2_t z = vzipq_u16(bg, ra);
+    vst1q_u32(dst + x, vreinterpretq_u32_u16(z.val[0]));
+    vst1q_u32(dst + x + 4, vreinterpretq_u32_u16(z.val[1]));
+  }
+
+  for (; x < width; ++x) {
+    dst[x] = yuvToWord(yrow[x], urow[x >> 1], vrow[x >> 1]);
+  }
 }
 
 /* libavc asks the application for aligned memory. */
@@ -431,29 +542,61 @@ void ScreenVideo::present(const uint8_t *y, const uint8_t *u, const uint8_t *v,
    * BT.601 limited range (Y 16..235, U/V 16..240), the H.264 default.
    * Nearest-neighbour scaling keeps the aspect ratio when the stream size
    * differs from the window size.
+   *
+   * The panel scans out B,G,R,A even though the window is declared
+   * SCREEN_FORMAT_RGBA8888 (verified with tools/color_bars: the panel
+   * shows blue where the buffer holds red), so yuvToWord() packs B,G,R,A.
    */
-  for (int dy = 0; dy < height_; ++dy) {
-    const int sy = (int)((int64_t)dy * h / height_);
-    const uint8_t *yrow = y + (size_t)sy * yStride;
-    const uint8_t *urow = u + (size_t)(sy >> 1) * uStride;
-    const uint8_t *vrow = v + (size_t)(sy >> 1) * uStride;
-    uint8_t *drow = dst + (size_t)dy * stride;
-    for (int dx = 0; dx < width_; ++dx) {
-      const int sx = (int)((int64_t)dx * w / width_);
-      const int c = (int)yrow[sx] - 16;
-      const int d = (int)urow[sx >> 1] - 128;
-      const int e = (int)vrow[sx >> 1] - 128;
-      const int r = (298 * c + 409 * e + 128) >> 8;
-      const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-      const int b = (298 * c + 516 * d + 128) >> 8;
-      uint8_t *p = drow + (size_t)dx * 4;
-      /* The panel scans out B,G,R,A even though the window is declared
-       * SCREEN_FORMAT_RGBA8888 (verified with tools/color_bars: the
-       * panel shows blue where the buffer holds red). */
-      p[0] = clamp8(b);
-      p[1] = clamp8(g);
-      p[2] = clamp8(r);
-      p[3] = 0xFF;
+  const bool aligned = ((uintptr_t)dst & 15) == 0 && (stride & 15) == 0 &&
+                       ((uintptr_t)dst & 3) == 0;
+  if (w == width_ && h == height_ && (width_ & 7) == 0 && aligned &&
+      yStride >= w && uStride >= (w >> 1)) {
+    for (int dy = 0; dy < height_; ++dy) {
+      const uint8_t *yrow = y + (size_t)dy * yStride;
+      const uint8_t *urow = u + (size_t)(dy >> 1) * uStride;
+      const uint8_t *vrow = v + (size_t)(dy >> 1) * uStride;
+      uint8_t *drow = dst + (size_t)dy * stride;
+      convertRowNeon(yrow, urow, vrow, drow, width_);
+    }
+  } else {
+    /* Scaling / odd-stride fallback.  Precompute the nearest-neighbour
+     * source indices so the hot loop has no integer divisions. */
+    if ((int)xmap_.size() != width_ || mapSrcW_ != w ||
+        (int)ymap_.size() != height_ || mapSrcH_ != h) {
+      xmap_.resize(width_);
+      ymap_.resize(height_);
+      for (int dx = 0; dx < width_; ++dx) {
+        xmap_[dx] = (int)((int64_t)dx * w / width_);
+      }
+      for (int dy = 0; dy < height_; ++dy) {
+        ymap_[dy] = (int)((int64_t)dy * h / height_);
+      }
+      mapSrcW_ = w;
+      mapSrcH_ = h;
+    }
+    for (int dy = 0; dy < height_; ++dy) {
+      const int sy = ymap_[dy];
+      const uint8_t *yrow = y + (size_t)sy * yStride;
+      const uint8_t *urow = u + (size_t)(sy >> 1) * uStride;
+      const uint8_t *vrow = v + (size_t)(sy >> 1) * uStride;
+      uint8_t *drow = dst + (size_t)dy * stride;
+      if (aligned) {
+        uint32_t *d32 = (uint32_t *)drow;
+        for (int dx = 0; dx < width_; ++dx) {
+          const int sx = xmap_[dx];
+          d32[dx] = yuvToWord(yrow[sx], urow[sx >> 1], vrow[sx >> 1]);
+        }
+      } else {
+        for (int dx = 0; dx < width_; ++dx) {
+          const int sx = xmap_[dx];
+          uint32_t word = yuvToWord(yrow[sx], urow[sx >> 1], vrow[sx >> 1]);
+          uint8_t *p = drow + (size_t)dx * 4;
+          p[0] = (uint8_t)word;
+          p[1] = (uint8_t)(word >> 8);
+          p[2] = (uint8_t)(word >> 16);
+          p[3] = 0xff;
+        }
+      }
     }
   }
 

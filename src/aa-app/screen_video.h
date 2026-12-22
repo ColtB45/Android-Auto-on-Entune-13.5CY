@@ -73,6 +73,12 @@ class ScreenVideo {
   int height_;
   int frames_;
   bool failed_;
+
+  /* Nearest-neighbour lookup tables for the scaled fallback path. */
+  std::vector<int> xmap_;
+  std::vector<int> ymap_;
+  int mapSrcW_ = -1;
+  int mapSrcH_ = -1;
 };
 
 }  // namespace aa

@@ -239,9 +239,11 @@ class VideoSink
      * The DHU grants two credits on the video channel (Config
      * max_unacked: 2) and then replenishes one credit per message with
      * `ack: 1`.  Two credits of slack matter: with a single credit a
-     * late ack stalls the phone's encoder permanently.
+     * late ack stalls the phone's encoder permanently.  Keeping the
+     * window at 2 also bounds queued video to ~66 ms at 30 fps, so a
+     * transient render stall cannot build up seconds of stale frames.
      */
-    response.set_max_unacked(30);
+    response.set_max_unacked(2);
     response.add_configuration_indices(0);
 
     auto promise = aasdk::channel::SendPromise::defer(strand_);

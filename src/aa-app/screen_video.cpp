@@ -3,7 +3,7 @@
  *
  * Pipeline:
  *
- *   AA media frames (Annex-B)  ->  AOSP libavc (NEON, 1 core default)
+ *   AA media frames (Annex-B)  ->  AOSP libavc (NEON, 2 cores)
  *       -> planar YUV420P
  *       -> software YUV -> RGBA8888 (the display pipeline only accepts
  *          packed RGB: graphics.conf lists rgba8888 rgbx8888 rgba5551
@@ -43,11 +43,11 @@ namespace {
 /* Entune's HMI layer is above 100000; stay well clear of it. */
 const int kZOrder = 1000000;
 
-/* The DRA74x has two Cortex-A15 cores, but libavc's second-core decode
- * adds thread/synchronisation overhead.  Single-core decode still holds
- * 800x480@30 with ample headroom and uses less CPU, memory and second-core
- * bandwidth, leaving the other core to the head unit's native services.
- * AA_VIDEO_CORES=2 restores two-core decode for extra latency headroom. */
+/* Use both Cortex-A15 cores for libavc: parallel reconstruction/deblocking
+ * shortens the per-frame decode wall time so the asio input/touch path stays
+ * responsive during busy map scrolling.  Single-core decode reduces total
+ * CPU slightly but can miss the 30 fps deadline on complex frames and causes
+ * visible stutter; AA_VIDEO_CORES=1 remains available for testing. */
 UWORD32 numCores() {
   static const UWORD32 cores = []() -> UWORD32 {
     const char *env = getenv("AA_VIDEO_CORES");
@@ -57,7 +57,7 @@ UWORD32 numCores() {
         return (UWORD32)n;
       }
     }
-    return 1;
+    return 2;
   }();
   return cores;
 }

@@ -134,6 +134,7 @@ extern "C" {
 namespace {
 
 std::atomic<bool> g_running(true);
+std::atomic<bool> g_usbRunning(true);
 
 void onSignal(int) {
   g_running.store(false);
@@ -160,6 +161,29 @@ constexpr int kDisplayWidth = 800;
 constexpr int kDisplayHeight = 480;
 constexpr int kDensity = 160;
 
+/*
+ * Per-connection disconnect latch.  Both the libusb hotplug thread and the
+ * asio control channel can report that the phone went away; the main thread
+ * waits on this and tears the session down exactly once.
+ */
+struct ConnectionState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool disconnected = false;
+  std::string reason;
+
+  void notifyDisconnected(const char *why) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!disconnected) {
+        reason = why != nullptr ? why : "";
+      }
+      disconnected = true;
+    }
+    cv.notify_all();
+  }
+};
+
 }  // namespace
 
 /*
@@ -183,7 +207,8 @@ class VideoSink
         sessionId_(0),
         file_(nullptr),
         capture_(getenv("AA_CAPTURE") != nullptr),
-        videoStarted_(false) {
+        videoStarted_(false),
+        stopped_(false) {
     service_ = std::make_shared<
         aasdk::channel::mediasink::video::VideoMediaSinkService>(
         strand_, messenger, aasdk::messenger::ChannelId::MEDIA_SINK_VIDEO);
@@ -193,13 +218,21 @@ class VideoSink
     service_->receive(shared_from_this());
   }
 
+  /* Destroy the AA Screen window (revealing the stock UI) and decoder.
+   * Called on the asio thread during session teardown. */
+  void stop() {
+    stopped_ = true;
+    closeFile();
+    video_.shutdown();
+  }
+
   /*
    * The decoder and the Screen window are created on the first frame so
    * that a failed display init never blocks the protocol handshake, and
    * so the window only exists while a projection is actually running.
    */
   void ensureVideo() {
-    if (videoStarted_) {
+    if (videoStarted_ || stopped_) {
       return;
     }
     videoStarted_ = true;
@@ -307,6 +340,9 @@ class VideoSink
   void onMediaWithTimestampIndication(
       aasdk::messenger::Timestamp::ValueType timestamp,
       const aasdk::common::DataConstBuffer &buffer) override {
+    if (stopped_) {
+      return;
+    }
     ++frames_;
 
     if (frames_ <= 60 || frames_ % 100 == 0) {
@@ -328,6 +364,9 @@ class VideoSink
   /* MEDIA_MESSAGE_CODEC_CONFIG: SPS/PPS ahead of the first frame. */
   void onMediaIndication(const aasdk::common::DataConstBuffer &buffer)
       override {
+    if (stopped_) {
+      return;
+    }
     logf("video: codec config %zu bytes", buffer.size);
     writeFrame(buffer);
 
@@ -425,6 +464,7 @@ class VideoSink
   FILE *file_;
   bool capture_;
   bool videoStarted_;
+  bool stopped_;
   aa::ScreenVideo video_;
 };
 
@@ -584,6 +624,14 @@ class TouchCommandFile : public std::enable_shared_from_this<TouchCommandFile> {
 
     logf("touch: listening on %s at offset %ld", path, (long)offset_);
     schedulePoll();
+  }
+
+  void stop() {
+    timer_.cancel();
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
   }
 
  private:
@@ -748,15 +796,24 @@ class AcuaTouchSource
   typedef int (*fn_rcv)(unsigned short, unsigned short, void *, int);
   typedef int (*fn_regnode)(unsigned, int, int);
 
-  AcuaTouchSource(boost::asio::io_service::strand &strand,
-                  std::shared_ptr<InputSource> input)
-      : strand_(strand), input_(std::move(input)) {}
+  AcuaTouchSource() = default;
 
   ~AcuaTouchSource() { stop(); }
 
+  /*
+   * The ACUA listener thread is persistent for the process lifetime.
+   * Attach/detach bracket each Android Auto session: detach unregisters our
+   * pno and restores vehicle.exe's native touch listeners, then the same
+   * thread (same ACUA pno, same libacua bootstrap) waits for the next phone.
+   * This avoids re-running _sys_SetupMM21API/_sys_SetThreadInfo and keeps
+   * native touch alive whenever no phone is projecting.
+   */
   bool start() {
-    if (started_) {
-      return true;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (started_) {
+        return true;
+      }
     }
 
     struct sigaction sa;
@@ -775,7 +832,8 @@ class AcuaTouchSource
     sigaction(SIGUSR1, &wake, nullptr);
 
     g_acuaFaulted = 0;
-    stop_.store(false);
+    quit_.store(false);
+    detach_.store(false);
     done_.store(false);
     int rc = pthread_create(&thread_, nullptr, &AcuaTouchSource::threadMain,
                             this);
@@ -784,21 +842,74 @@ class AcuaTouchSource
       thread_ = 0;
       return false;
     }
+    std::lock_guard<std::mutex> lock(mu_);
     started_ = true;
     return true;
   }
 
-  void stop() {
+  /* Hand a new session's input sink to the listener thread. */
+  void attach(boost::asio::io_service::strand &strand,
+              std::shared_ptr<InputSource> input) {
+    bool launch = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!started_ || failed_) {
+        logf("touch: ACUA service unavailable; input not attached");
+        return;
+      }
+      strand_ = &strand;
+      input_ = std::move(input);
+      detach_.store(false);
+      wantAttach_ = true;
+      launch = busy_;
+    }
+    logf("touch: arming ACUA listener for new session");
+    cv_.notify_all();
+    (void)launch;
+  }
+
+  /*
+   * Stop listening, unregister 0x7f03 and restore the native listeners
+   * before returning.  The ACUA thread stays alive for the next session.
+   */
+  void detach() {
     if (!started_) {
       return;
     }
-    stop_.store(true);
-    pthread_t thread = thread_;
+    std::unique_lock<std::mutex> lock(mu_);
+    wantAttach_ = false;
+    detach_.store(true);
+    cv_.notify_all();
+    while (busy_) {
+      lock.unlock();
+      pthread_kill(thread_, SIGUSR1);
+      usleep(5000);
+      lock.lock();
+      if (busy_) {
+        cv_.wait_for(lock, std::chrono::milliseconds(20));
+      }
+    }
+    input_.reset();
+    strand_ = nullptr;
+    detach_.store(false);
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!started_) {
+        return;
+      }
+      quit_.store(true);
+      wantAttach_ = false;
+      detach_.store(true);
+    }
+    cv_.notify_all();
     for (int i = 0; i < 1000 && !done_.load(); ++i) {
-      pthread_kill(thread, SIGUSR1);
+      pthread_kill(thread_, SIGUSR1);
       usleep(5000);
     }
-    pthread_join(thread, nullptr);
+    pthread_join(thread_, nullptr);
     thread_ = 0;
     started_ = false;
     logf("touch: ACUA listener stopped");
@@ -807,7 +918,7 @@ class AcuaTouchSource
  private:
   static void *threadMain(void *arg) {
     AcuaTouchSource *self = static_cast<AcuaTouchSource *>(arg);
-    self->run();
+    self->threadLoop();
     self->done_.store(true);
     return nullptr;
   }
@@ -827,12 +938,62 @@ class AcuaTouchSource
     return true;
   }
 
-  void run() {
-    logf("touch: starting ACUA listener on pno 0x%04x", kAcuaPno);
+  void threadLoop() {
+    logf("touch: starting ACUA listener service");
 
     bool ok = guarded("bootstrap", [this]() { bootstrap(); });
     if (!ok || !ready_) {
-      cleanup(true);
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        failed_ = true;
+      }
+      logf("touch: ACUA service unavailable; native touch left alone");
+      cv_.notify_all();
+      return;
+    }
+    drainStale();
+    if (g_acuaFaulted) {
+      std::lock_guard<std::mutex> lock(mu_);
+      failed_ = true;
+      cv_.notify_all();
+      return;
+    }
+
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this]() {
+          return quit_.load() || (wantAttach_ && !busy_);
+        });
+        if (quit_.load()) {
+          break;
+        }
+        wantAttach_ = false;
+        if (detach_.load() || input_ == nullptr || strand_ == nullptr) {
+          continue;
+        }
+        busy_ = true;
+      }
+      runSession();
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        busy_ = false;
+      }
+      cv_.notify_all();
+    }
+  }
+
+  void runSession() {
+    logf("touch: starting ACUA listener on pno 0x%04x", kAcuaPno);
+    registered_ = false;
+    haveSnap_ = false;
+    snapCount_ = 0;
+    vehiclePid_ = 0;
+    down_ = false;
+    lastX_ = lastY_ = -1;
+    badMessages_ = 0;
+
+    if (detach_.load()) {
       return;
     }
 
@@ -847,6 +1008,10 @@ class AcuaTouchSource
       cleanup(true);
       return;
     }
+    if (detach_.load()) {
+      cleanup(true);
+      return;
+    }
 
     int rc = -1;
     if (!guarded("register", [this, &rc]() {
@@ -858,20 +1023,20 @@ class AcuaTouchSource
     logf("touch: register(0x%04x, 20, 800, 480) -> %d", kAcuaPno, rc);
     if (rc != 0) {
       if (rc == -5) {
-        logf("touch: registration table full (-5); not retrying");
+        logf("touch: registration table full (-5); restoring native touch");
       } else if (rc == -4) {
         logf("touch: registration bad arguments (-4)");
       } else {
         logf("touch: registration failed with 0x%08x", (unsigned)rc);
       }
-      cleanup(false);
+      cleanup(true);
       return;
     }
     registered_ = true;
     logf("touch: registered; listening for panel touches");
 
     unsigned char buf[kAcuaRcvSize];
-    while (!stop_.load()) {
+    while (!detach_.load() && !quit_.load()) {
       int r = 0;
       if (!guarded("receive", [&]() {
             r = rcv_(kAcuaPno, kAcuaRcvSize, buf, 0);
@@ -1066,7 +1231,7 @@ class AcuaTouchSource
       }
       logf("touch: %d native touch listener(s) left", left);
     }
-    logf("touch: native UI touch is OFF until aa-app exits");
+    logf("touch: native UI touch is OFF while phone projects");
   }
 
   void cleanup(bool restore) {
@@ -1150,8 +1315,13 @@ class AcuaTouchSource
   }
 
   void postTouch(int x, int y, int action) {
+    /* detach() waits for busy_ to clear before releasing input_/strand_. */
     auto input = input_;
-    strand_.post([input, x, y, action]() {
+    boost::asio::io_service::strand *strand = strand_;
+    if (!input || strand == nullptr) {
+      return;
+    }
+    strand->post([input, x, y, action]() {
       input->sendTouch(x, y, action);
     });
   }
@@ -1339,11 +1509,17 @@ class AcuaTouchSource
          skip, bad);
   }
 
-  boost::asio::io_service::strand &strand_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool wantAttach_ = false;
+  bool busy_ = false;
+  bool failed_ = false;
+  boost::asio::io_service::strand *strand_ = nullptr;
   std::shared_ptr<InputSource> input_;
   pthread_t thread_ = 0;
   bool started_ = false;
-  std::atomic<bool> stop_{false};
+  std::atomic<bool> quit_{false};
+  std::atomic<bool> detach_{false};
   std::atomic<bool> done_{false};
 
   void *H_ = nullptr;
@@ -1681,14 +1857,16 @@ class AudioOutput {
     thread_ = std::thread([this]() { writerLoop(); });
   }
 
-  ~AudioOutput() {
-    stop_.store(true);
+  ~AudioOutput() { stop(); }
+
+  void stop() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stop_.store(true);
     }
     cv_.notify_all();
-    if (thread_.joinable()) {
+    if (thread_.joinable() &&
+        thread_.get_id() != std::this_thread::get_id()) {
       thread_.join();
     }
     closePcm();
@@ -2127,6 +2305,12 @@ class AudioSink
 
   void start() { service_->receive(shared_from_this()); }
 
+  void stop() {
+    if (output_) {
+      output_->stop();
+    }
+  }
+
   void onChannelOpenRequest(
       const aap_protobuf::service::control::message::ChannelOpenRequest
           &request) override {
@@ -2267,9 +2451,13 @@ class AudioSink
 class Session : public aasdk::channel::control::IControlServiceChannelEventHandler,
                 public std::enable_shared_from_this<Session> {
  public:
-  Session(aasdk::usb::IUSBWrapper &usbWrapper, boost::asio::io_service &ioService)
+  Session(aasdk::usb::IUSBWrapper &usbWrapper, boost::asio::io_service &ioService,
+          std::shared_ptr<AcuaTouchSource> touchService,
+          std::shared_ptr<ConnectionState> connection)
       : usbWrapper_(usbWrapper),
         ioService_(ioService),
+        touchService_(std::move(touchService)),
+        connection_(std::move(connection)),
         controlStrand_(ioService),
         sensorStrand_(ioService),
         videoStrand_(ioService),
@@ -2285,13 +2473,54 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
   ~Session() { stopInput(); }
 
   void stopInput() {
-    if (acuaTouch_) {
-      acuaTouch_->stop();
+    if (touchAttached_ && touchService_) {
+      touchService_->detach();
+      /*
+       * Flush touch reports already posted to the input strand before the
+       * session is retired, so none of them reference stale strand/input
+       * state after teardown.
+       */
+      std::mutex m;
+      std::condition_variable cv;
+      bool done = false;
+      inputStrand_.post([&m, &cv, &done]() {
+        {
+          std::lock_guard<std::mutex> lock(m);
+          done = true;
+        }
+        cv.notify_all();
+      });
+      std::unique_lock<std::mutex> lock(m);
+      cv.wait(lock, [&done]() { return done; });
+      touchAttached_ = false;
     }
   }
 
+  /* Called on the main thread before the UI/touch teardown is posted. */
+  void beginShutdown() {
+    stopping_.store(true);
+    stopInput();
+  }
+
+  /* Stop video, audio, timers and USB transfers on the asio thread. */
+  void shutdownIo() {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    ioService_.post([this, &m, &cv, &done]() {
+      doShutdownIo();
+      {
+        std::lock_guard<std::mutex> lock(m);
+        done = true;
+      }
+      cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait(lock, [&done]() { return done; });
+  }
+
   /* Build the stack on top of an already-resolved AOAP device handle. */
-  void start(aasdk::usb::DeviceHandle handle) {
+  bool start(aasdk::usb::DeviceHandle handle) {
     logf("AOAP device resolved; bringing up transport");
 
     try {
@@ -2378,9 +2607,6 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
       if (getenv("AA_TOUCH_CMD") != nullptr) {
         touchCommands_ = std::make_shared<TouchCommandFile>(
             inputStrand_, ioService_, inputSource_);
-      } else {
-        acuaTouch_ = std::make_shared<AcuaTouchSource>(
-            inputStrand_, inputSource_);
       }
       microphoneSource_ =
           std::make_shared<MicrophoneSource>(microphoneStrand_, messenger_);
@@ -2388,11 +2614,12 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
           std::make_shared<MediaPlayback>(playbackStrand_, messenger_);
     } catch (const std::exception &e) {
       logf("session setup failed: %s", e.what());
-      return;
+      return false;
     }
 
     controlChannel_->receive(shared_from_this());
     sendVersionRequest();
+    return true;
   }
 
   /* ---- control channel event handler ---- */
@@ -2677,6 +2904,9 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
 
   void onChannelError(const aasdk::error::Error &e) override {
     logf("control channel error: %s", e.what());
+    if (!stopping_.load() && connection_) {
+      connection_->notifyDisconnected("control channel error");
+    }
   }
 
  private:
@@ -2868,9 +3098,9 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     inputSource_->start();
     if (touchCommands_) {
       touchCommands_->start();
-    }
-    if (acuaTouch_) {
-      acuaTouch_->start();
+    } else if (touchService_) {
+      touchService_->attach(inputStrand_, inputSource_);
+      touchAttached_ = true;
     }
     microphoneSource_->start();
     mediaPlayback_->start();
@@ -2939,8 +3169,37 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     controlChannel_->sendHandshake(std::move(buffer), std::move(promise));
   }
 
+  void doShutdownIo() {
+    if (pingRunning_) {
+      pingTimer_.cancel();
+      pingRunning_ = false;
+    }
+    if (touchCommands_) {
+      touchCommands_->stop();
+    }
+    if (videoSink_) {
+      videoSink_->stop();
+    }
+    if (audioSink_) {
+      audioSink_->stop();
+    }
+    if (guidanceSink_) {
+      guidanceSink_->stop();
+    }
+    if (transport_) {
+      transport_->stop();
+    }
+    if (messenger_) {
+      messenger_->stop();
+    }
+  }
+
   aasdk::usb::IUSBWrapper &usbWrapper_;
   boost::asio::io_service &ioService_;
+  std::shared_ptr<AcuaTouchSource> touchService_;
+  std::shared_ptr<ConnectionState> connection_;
+  std::atomic<bool> stopping_{false};
+  bool touchAttached_ = false;
   boost::asio::io_service::strand controlStrand_;
   boost::asio::io_service::strand sensorStrand_;
   boost::asio::io_service::strand videoStrand_;
@@ -2964,7 +3223,6 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
   std::shared_ptr<AudioSink> guidanceSink_;
   std::shared_ptr<InputSource> inputSource_;
   std::shared_ptr<TouchCommandFile> touchCommands_;
-  std::shared_ptr<AcuaTouchSource> acuaTouch_;
   std::shared_ptr<MicrophoneSource> microphoneSource_;
   std::shared_ptr<MediaPlayback> mediaPlayback_;
 
@@ -3024,6 +3282,54 @@ static int resetStaleAccessory() {
   return reset == 0 ? 2 : 0;
 }
 
+/*
+ * Tracks the active session's USB device so a physical unplug (the libusb
+ * DEVICE_LEFT hotplug event, delivered on the libusbdi event thread) can
+ * promptly tear the session down and restore the native UI.
+ */
+struct HotplugBridge {
+  std::mutex mutex;
+  libusb_device *activeDevice = nullptr;
+  std::shared_ptr<ConnectionState> activeConnection;
+};
+
+static HotplugBridge g_hotplug;
+
+static int onHotplugLeft(libusb_context *, libusb_device *device,
+                         libusb_hotplug_event event, void *) {
+  if (event != LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT) {
+    return 0;
+  }
+  std::shared_ptr<ConnectionState> connection;
+  {
+    std::lock_guard<std::mutex> lock(g_hotplug.mutex);
+    if (g_hotplug.activeDevice == device) {
+      connection = g_hotplug.activeConnection;
+      g_hotplug.activeDevice = nullptr;
+      g_hotplug.activeConnection.reset();
+    }
+  }
+  if (connection) {
+    logf("usb: active phone disconnected");
+    connection->notifyDisconnected("USB device removed");
+  }
+  return 0;
+}
+
+struct HubDelivery {
+  std::mutex mutex;
+  std::condition_variable cv;
+  aasdk::usb::DeviceHandle handle;
+  bool haveHandle = false;
+  bool aborted = false;
+  std::string error;
+};
+
+struct RetiredSession {
+  std::shared_ptr<Session> session;
+  std::chrono::steady_clock::time_point retiredAt;
+};
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "reset") == 0) {
     return resetStaleAccessory();
@@ -3051,6 +3357,16 @@ int main(int argc, char **argv) {
   }
   logf("libusb initialised");
 
+  libusb_hotplug_callback_handle leftCallback = 0;
+  int hotplugResult = libusb_hotplug_register_callback(
+      context, LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT, LIBUSB_HOTPLUG_NO_FLAGS,
+      0x18D1, LIBUSB_HOTPLUG_MATCH_ANY, LIBUSB_HOTPLUG_MATCH_ANY,
+      &onHotplugLeft, nullptr, &leftCallback);
+  if (hotplugResult != LIBUSB_SUCCESS) {
+    logf("usb: device-left hotplug registration failed: %d", hotplugResult);
+    leftCallback = 0;
+  }
+
   aasdk::usb::USBWrapper usbWrapper(context);
   boost::asio::io_service ioService;
 
@@ -3061,17 +3377,23 @@ int main(int argc, char **argv) {
   auto hub = std::make_shared<aasdk::usb::USBHub>(usbWrapper, ioService,
                                                   queryChainFactory);
 
+  /* One persistent ACUA touch thread; attach/detach brackets each session. */
+  auto touchService = std::make_shared<AcuaTouchSource>();
+  if (!touchService->start()) {
+    logf("touch: failed to start ACUA service");
+  }
+
   /* URB completions are delivered from libusb_handle_events(). */
   std::thread usbThread([context]() {
-    while (g_running.load()) {
+    while (g_usbRunning.load()) {
       int rc = libusb_handle_events(context);
-      if (rc != 0) {
+      if (rc != 0 && g_usbRunning.load()) {
         logf("libusb_handle_events: %d", rc);
       }
     }
   });
 
-  /* Keeps ioService::run() alive for the whole session. */
+  /* Keeps ioService::run() alive across phone disconnect/reconnect cycles. */
   auto work = std::make_shared<boost::asio::io_service::work>(ioService);
   std::thread asioThread([&ioService]() {
     try {
@@ -3081,28 +3403,221 @@ int main(int argc, char **argv) {
     }
   });
 
-  std::shared_ptr<Session> session;
-  auto hubPromise = aasdk::usb::IUSBHub::Promise::defer(ioService);
-  hubPromise->then(
-      [&](aasdk::usb::DeviceHandle handle) {
-        logf("hub: AOAP device ready");
-        session = std::make_shared<Session>(usbWrapper, ioService);
-        session->start(std::move(handle));
-      },
-      [](const aasdk::error::Error &e) {
-        logf("hub: no device: %s", e.what());
-      });
+  auto armHub = [&](const std::shared_ptr<HubDelivery> &delivery) {
+    auto hubPromise = aasdk::usb::IUSBHub::Promise::defer(ioService);
+    hubPromise->then(
+        [delivery](aasdk::usb::DeviceHandle handle) {
+          std::lock_guard<std::mutex> lock(delivery->mutex);
+          if (!delivery->aborted) {
+            delivery->handle = std::move(handle);
+            delivery->haveHandle = true;
+          }
+          delivery->cv.notify_all();
+        },
+        [delivery](const aasdk::error::Error &e) {
+          std::lock_guard<std::mutex> lock(delivery->mutex);
+          delivery->aborted = true;
+          delivery->error = e.what();
+          delivery->cv.notify_all();
+        });
+    hub->start(std::move(hubPromise));
+  };
 
+  std::vector<RetiredSession> retired;
+  auto pruneRetired = [&](bool force) {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = retired.begin(); it != retired.end();) {
+      const bool aged =
+          now - it->retiredAt >= std::chrono::milliseconds(750);
+      if (it->session.use_count() == 1 && (force || aged)) {
+        it = retired.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  };
+
+  auto clearActiveConnection =
+      [](const std::shared_ptr<ConnectionState> &connection) {
+        std::lock_guard<std::mutex> lock(g_hotplug.mutex);
+        if (g_hotplug.activeConnection == connection) {
+          g_hotplug.activeDevice = nullptr;
+          g_hotplug.activeConnection.reset();
+        }
+      };
+
+  std::shared_ptr<Session> session;
+  std::shared_ptr<ConnectionState> connection;
+  auto delivery = std::make_shared<HubDelivery>();
+
+  armHub(delivery);
   logf("waiting for an Android Auto phone on the USB port");
-  hub->start(std::move(hubPromise));
 
   while (g_running.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    pruneRetired(false);
+
+    if (session) {
+      bool disconnected = false;
+      std::string reason;
+      {
+        std::unique_lock<std::mutex> lock(connection->mutex);
+        connection->cv.wait_for(lock, std::chrono::milliseconds(200),
+                                [&]() {
+                                  return connection->disconnected ||
+                                         !g_running.load();
+                                });
+        if (connection->disconnected) {
+          disconnected = true;
+          reason = connection->reason;
+        }
+      }
+      if (!g_running.load()) {
+        break;
+      }
+      if (!disconnected) {
+        continue;
+      }
+
+      logf("session: phone disconnected (%s)",
+           reason.empty() ? "unknown" : reason.c_str());
+      clearActiveConnection(connection);
+      session->beginShutdown();
+      logf("session: native UI and touch restored");
+      session->shutdownIo();
+      logf("session: I/O stopped; waiting for next phone");
+
+      retired.push_back({session, std::chrono::steady_clock::now()});
+      session.reset();
+      connection.reset();
+
+      /* Re-register the hub watcher (LIBUSB_HOTPLUG_ENUMERATE catches a phone
+       * that was already plugged back in while we were tearing down). */
+      hub->cancel();
+      delivery = std::make_shared<HubDelivery>();
+      armHub(delivery);
+      logf("waiting for an Android Auto phone on the USB port");
+      continue;
+    }
+
+    aasdk::usb::DeviceHandle handle;
+    bool gotHandle = false;
+    bool aborted = false;
+    std::string hubError;
+    {
+      std::unique_lock<std::mutex> lock(delivery->mutex);
+      delivery->cv.wait_for(lock, std::chrono::milliseconds(200),
+                            [&]() {
+                              return delivery->haveHandle ||
+                                     delivery->aborted || !g_running.load();
+                            });
+      if (delivery->haveHandle) {
+        handle = std::move(delivery->handle);
+        delivery->haveHandle = false;
+        gotHandle = true;
+      } else if (delivery->aborted) {
+        aborted = true;
+        hubError = delivery->error;
+        delivery->aborted = false;
+      }
+    }
+    if (!g_running.load()) {
+      break;
+    }
+    if (aborted) {
+      logf("hub: no device: %s", hubError.c_str());
+      hub->cancel();
+      delivery = std::make_shared<HubDelivery>();
+      armHub(delivery);
+      continue;
+    }
+    if (!gotHandle) {
+      continue;
+    }
+
+    auto newConnection = std::make_shared<ConnectionState>();
+    libusb_device *device = usbWrapper.getDevice(handle);
+    bool vanished = false;
+    {
+      std::lock_guard<std::mutex> lock(g_hotplug.mutex);
+      if (device == nullptr || libusb_device_is_removed(device)) {
+        vanished = true;
+      } else {
+        g_hotplug.activeDevice = device;
+        g_hotplug.activeConnection = newConnection;
+      }
+    }
+    if (vanished) {
+      logf("usb: device vanished before session start");
+      hub->cancel();
+      delivery = std::make_shared<HubDelivery>();
+      armHub(delivery);
+      continue;
+    }
+
+    logf("hub: AOAP device ready");
+    auto newSession = std::make_shared<Session>(
+        usbWrapper, ioService, touchService, newConnection);
+    if (!newSession->start(std::move(handle))) {
+      logf("session: setup failed; retrying USB discovery");
+      clearActiveConnection(newConnection);
+      newSession->beginShutdown();
+      newSession->shutdownIo();
+      retired.push_back(
+          {newSession, std::chrono::steady_clock::now()});
+      newSession.reset();
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      hub->cancel();
+      delivery = std::make_shared<HubDelivery>();
+      armHub(delivery);
+      continue;
+    }
+
+    session = std::move(newSession);
+    connection = std::move(newConnection);
   }
 
   logf("shutting down");
+  if (session) {
+    clearActiveConnection(connection);
+    session->beginShutdown();
+    logf("shutdown: input stopped");
+    session->shutdownIo();
+    logf("shutdown: session I/O stopped");
+    retired.push_back({session, std::chrono::steady_clock::now()});
+    session.reset();
+    connection.reset();
+  }
+
   hub->cancel();
+  {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    ioService.post([&m, &cv, &done]() {
+      {
+        std::lock_guard<std::mutex> lock(m);
+        done = true;
+      }
+      cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait_for(lock, std::chrono::seconds(2), [&done]() { return done; });
+  }
   logf("shutdown: hub cancelled");
+
+  /* Let cancelled bulk transfers complete and release their handles while
+   * both the asio and libusb event threads are still running. */
+  for (int i = 0; i < 100; ++i) {
+    pruneRetired(true);
+    if (retired.empty()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+  touchService->stop();
+
   work.reset();
   logf("shutdown: work reset");
   ioService.stop();
@@ -3110,17 +3625,23 @@ int main(int argc, char **argv) {
 
   asioThread.join();
   logf("shutdown: asio thread joined");
+
+  /* Execute any handlers still queued in the stopped io_service so their
+   * captured USB handles are released before libusb_exit(). */
+  ioService.reset();
+  while (ioService.poll() > 0) {
+  }
+
+  g_usbRunning.store(false);
   usbThread.join();
   logf("shutdown: usb thread joined");
 
-  if (session) {
-    session->stopInput();
-    logf("shutdown: input stopped");
-  }
-  session.reset();
-  logf("shutdown: session reset");
+  retired.clear();
   hub.reset();
   logf("shutdown: hub reset");
+  if (leftCallback != 0) {
+    libusb_hotplug_deregister_callback(context, leftCallback);
+  }
   libusb_exit(context);
   logf("shutdown: libusb exited");
 

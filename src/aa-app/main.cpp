@@ -38,6 +38,7 @@
 #include <cstdarg>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <functional>
 #include <setjmp.h>
 #include <signal.h>
 #include <ucontext.h>
@@ -782,6 +783,7 @@ struct AcuaRegEntry {
 };
 
 sigjmp_buf g_acuaJmp;
+std::mutex g_acuaBootstrapMutex;
 volatile sig_atomic_t g_acuaGuard = 0;
 volatile sig_atomic_t g_acuaGuardThread = 0;
 volatile sig_atomic_t g_acuaFaulted = 0;
@@ -1091,6 +1093,7 @@ class AcuaTouchSource
   }
 
   void bootstrap() {
+    std::lock_guard<std::mutex> libLock(g_acuaBootstrapMutex);
     if (!dlopen("/fs/sd0/libcpp.so.4", RTLD_NOW | RTLD_GLOBAL)) {
       logf("touch: libcpp preload failed: %s", dlerror());
     }
@@ -1577,6 +1580,560 @@ class AcuaTouchSource
 };
 
 /*
+ * Sound.exe VoiceIn/ECNR microphone capture backend.
+ *
+ * The stock Sound service owns the mic ADC and the QNX Acoustics SSE
+ * front end (CECNRFilter).  Its VoiceIn API (exported by /fs/sd0/libacua.so)
+ * is the same path libVBTAudioStream/vrmanager use for the onboard voice
+ * recogniser: the client registers 20 containers, Sound fills them with
+ * processed 16 kHz mono S16LE PCM, and a small inner notification
+ * (cmd 0xbe01, payload {list_id, buf_id}) tells us which container is
+ * ready; the container is re-registered after we consume it.
+ *
+ * For the VoiceIn device (device id 2) Sound selects its ECNR writer filter
+ * only when ECNR_EnableInfo_ShareMem says mode == 1.  libacua's
+ * ECNR_Enable(1, 0) maps to the VoiceIn/VR ECNR configuration under
+ * /fs/backup/sound/sse (AEC + mic analysis).  The HF (0/2) ECNR profiles
+ * are the 8 kHz hands-free/VoiceTransfer path and are not used here.
+ *
+ * All libacua/VoiceIn calls run on one persistent worker thread because
+ * libacua caches the ACUA pno per pthread and Sound's SoundAgent callback
+ * thread forwards notifications to the pno supplied in VoiceIn_AddBuffer.
+ * The worker bootstraps libacua with the same GOT-repair trick as touch.
+ */
+class SoundVoiceIn {
+ public:
+  using FrameCallback = std::function<void(const uint8_t *, size_t)>;
+
+  SoundVoiceIn() = default;
+  ~SoundVoiceIn();
+  SoundVoiceIn(const SoundVoiceIn &) = delete;
+  SoundVoiceIn &operator=(const SoundVoiceIn &) = delete;
+
+  bool startCapture(FrameCallback callback);
+  void stopCapture();
+  void shutdown();
+
+ private:
+  static constexpr unsigned short kPno = 0x7f10;
+  static constexpr unsigned kOffGetPno = 0x6a584u;
+  static constexpr size_t kRingBytes = 0x410;
+  static constexpr size_t kBufBytes = 640;  /* 20 ms at 16 kHz mono s16 */
+  static constexpr int kBufCount = 20;      /* same count as libVBTAudioStream */
+  static constexpr unsigned kRate = 16000;
+  /* VoiceIn_AddBuffer format word: high16=bits, low16=channels. */
+  static constexpr unsigned kFmtPacked = (16u << 16) | 1u;
+
+  struct VinDesc {
+    unsigned int type;      /* 0 = create input list, 1 = add buffer */
+    unsigned int reserved;  /* must be 0 */
+    void *buffer;
+    unsigned int size;
+  };
+
+  typedef int (*fn_setup)(void);
+  typedef unsigned short (*fn_getpno)(void);
+  typedef int (*fn_setinfo)(unsigned short, unsigned, unsigned, unsigned);
+  typedef int (*fn_regnode)(unsigned, int, int);
+  typedef int (*fn_rcv)(unsigned short, unsigned short, void *, int);
+  typedef int (*fn_vin_getdev)(unsigned, unsigned *);
+  typedef int (*fn_vin_add)(unsigned, VinDesc *, unsigned short *,
+                            unsigned short *, unsigned, unsigned, unsigned,
+                            unsigned, unsigned);
+  typedef int (*fn_vin_start)(unsigned, unsigned, unsigned, unsigned,
+                              unsigned);
+  typedef int (*fn_vin_stop)(unsigned, unsigned, unsigned, unsigned);
+  typedef int (*fn_ecnr_issup)(unsigned *);
+  typedef int (*fn_ecnr_isen)(unsigned *, unsigned *);
+  typedef int (*fn_ecnr_enable)(int, int);
+  typedef int (*fn_ecnr_disable)(void);
+
+  bool ensureBootstrapped();
+  void workerLoop();
+  bool doStartCapture();
+  void doStopCapture();
+  void pollMessages(const FrameCallback &callback);
+  void drainRx();
+  void enableEcnrIfNeeded();
+  void disableEcnrIfOurs();
+
+  void *handle_ = nullptr;
+  fn_setup setup_ = nullptr;
+  fn_getpno getpno_ = nullptr;
+  fn_setinfo setinfo_ = nullptr;
+  fn_regnode regnode_ = nullptr;
+  fn_rcv rcv_ = nullptr;
+  fn_vin_getdev getDev_ = nullptr;
+  fn_vin_add add_ = nullptr;
+  fn_vin_start vinStart_ = nullptr;
+  fn_vin_stop vinStop_ = nullptr;
+  fn_ecnr_issup ecnrIsSupported_ = nullptr;
+  fn_ecnr_isen ecnrIsEnabled_ = nullptr;
+  fn_ecnr_enable ecnrEnable_ = nullptr;
+  fn_ecnr_disable ecnrDisable_ = nullptr;
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::thread thread_;
+  bool threadStarted_ = false;
+  bool bootstrapDone_ = false;
+  bool bootOk_ = false;
+  bool quitting_ = false;
+  bool startPending_ = false;
+  bool startDone_ = false;
+  bool startOk_ = false;
+  bool stopPending_ = false;
+  bool stopDone_ = false;
+  bool capturingWorker_ = false;
+  bool captureActive_ = false;
+  FrameCallback frameCb_;
+
+  /* Worker-thread-only state. */
+  uint8_t *buffers_[kBufCount] = {};
+  unsigned short bufIds_[kBufCount] = {};
+  unsigned short listId_ = 0;
+  unsigned devId_ = 0;
+  int curIndex_ = 0;
+  bool ecnrEnabledByUs_ = false;
+  int addFailLogs_ = 0;
+  int mismatchLogs_ = 0;
+  unsigned long frames_ = 0;
+};
+
+SoundVoiceIn::~SoundVoiceIn() { shutdown(); }
+
+bool SoundVoiceIn::ensureBootstrapped() {
+  std::lock_guard<std::mutex> libLock(g_acuaBootstrapMutex);
+  if (!dlopen("/fs/sd0/libcpp.so.4", RTLD_NOW | RTLD_GLOBAL)) {
+    logf("microphone: SoundVoiceIn libcpp preload failed: %s", dlerror());
+  }
+  handle_ = dlopen("/fs/sd0/libacua.so", RTLD_NOW | RTLD_GLOBAL);
+  if (!handle_) {
+    logf("microphone: SoundVoiceIn dlopen libacua failed: %s", dlerror());
+    return false;
+  }
+  unsigned base = (unsigned)dlsym(handle_, "_sys_GetPno") - kOffGetPno;
+  if (acua_gotfix_apply(handle_, base) < 0) {
+    logf("microphone: SoundVoiceIn GOT repair failed (base 0x%08x)", base);
+    return false;
+  }
+
+  setup_ = reinterpret_cast<fn_setup>(dlsym(handle_, "_sys_SetupMM21API"));
+  getpno_ = reinterpret_cast<fn_getpno>(dlsym(handle_, "_sys_GetPno"));
+  setinfo_ = reinterpret_cast<fn_setinfo>(dlsym(handle_, "_sys_SetThreadInfo"));
+  regnode_ = reinterpret_cast<fn_regnode>(
+      dlsym(handle_, "ArtMsg_RegisterNode_mm21"));
+  rcv_ = reinterpret_cast<fn_rcv>(dlsym(handle_, "_sys_RcvMsg"));
+  getDev_ = reinterpret_cast<fn_vin_getdev>(
+      dlsym(handle_, "VoiceIn_GetDevID"));
+  add_ = reinterpret_cast<fn_vin_add>(dlsym(handle_, "VoiceIn_AddBuffer"));
+  vinStart_ = reinterpret_cast<fn_vin_start>(dlsym(handle_, "VoiceIn_Start"));
+  vinStop_ = reinterpret_cast<fn_vin_stop>(dlsym(handle_, "VoiceIn_Stop"));
+  ecnrIsSupported_ = reinterpret_cast<fn_ecnr_issup>(
+      dlsym(handle_, "ECNR_IsSupported"));
+  ecnrIsEnabled_ = reinterpret_cast<fn_ecnr_isen>(
+      dlsym(handle_, "ECNR_IsEnabled"));
+  ecnrEnable_ = reinterpret_cast<fn_ecnr_enable>(
+      dlsym(handle_, "ECNR_Enable"));
+  ecnrDisable_ = reinterpret_cast<fn_ecnr_disable>(
+      dlsym(handle_, "ECNR_Disable"));
+
+  if (!setup_ || !getpno_ || !setinfo_ || !regnode_ || !rcv_ || !getDev_ ||
+      !add_ || !vinStart_ || !vinStop_) {
+    logf("microphone: SoundVoiceIn missing libacua symbols");
+    return false;
+  }
+
+  int r = setup_();
+  if (r != 0) {
+    logf("microphone: SoundVoiceIn SetupMM21API failed: %d", r);
+    return false;
+  }
+  r = setinfo_(kPno, (unsigned)getpid(), (unsigned)pthread_self(), 0);
+  if (r != 0) {
+    logf("microphone: SoundVoiceIn SetThreadInfo failed: %d", r);
+    return false;
+  }
+  unsigned short pno = getpno_();
+  if (pno != kPno) {
+    logf("microphone: SoundVoiceIn GetPno got 0x%04x (wanted 0x%04x)",
+         pno, kPno);
+    return false;
+  }
+  r = regnode_(kPno, (int)getpid(), (int)pthread_self());
+  if (r != 0) {
+    logf("microphone: SoundVoiceIn ArtMsg node register failed: %d", r);
+    return false;
+  }
+  logf("microphone: Sound VoiceIn ready (pno 0x%04x)", kPno);
+  return true;
+}
+
+bool SoundVoiceIn::startCapture(FrameCallback callback) {
+  std::unique_lock<std::mutex> lock(mu_);
+  if (quitting_) {
+    return false;
+  }
+  if (!threadStarted_) {
+    threadStarted_ = true;
+    bootstrapDone_ = false;
+    bootOk_ = false;
+    thread_ = std::thread([this]() { workerLoop(); });
+    cv_.wait(lock, [this]() { return bootstrapDone_ || quitting_; });
+    if (!bootOk_) {
+      return false;
+    }
+  } else if (!bootstrapDone_ || !bootOk_) {
+    return false;
+  }
+  if (capturingWorker_ || startPending_) {
+    logf("microphone: SoundVoiceIn already capturing");
+    return false;
+  }
+  frameCb_ = std::move(callback);
+  startPending_ = true;
+  startDone_ = false;
+  startOk_ = false;
+  cv_.notify_all();
+  while (!startDone_ && !quitting_) {
+    cv_.wait_for(lock, std::chrono::milliseconds(100));
+  }
+  if (!startDone_) {
+    return false;
+  }
+  captureActive_ = startOk_;
+  return startOk_;
+}
+
+void SoundVoiceIn::stopCapture() {
+  std::unique_lock<std::mutex> lock(mu_);
+  if (!threadStarted_ || !bootOk_) {
+    return;
+  }
+  if (!capturingWorker_ && !startPending_) {
+    captureActive_ = false;
+    frameCb_ = nullptr;
+    return;
+  }
+  stopPending_ = true;
+  stopDone_ = false;
+  cv_.notify_all();
+  while (!stopDone_ && !quitting_) {
+    cv_.wait_for(lock, std::chrono::milliseconds(50));
+  }
+  captureActive_ = false;
+  frameCb_ = nullptr;
+}
+
+void SoundVoiceIn::shutdown() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!threadStarted_) {
+      return;
+    }
+    quitting_ = true;
+  }
+  cv_.notify_all();
+  if (thread_.joinable()) {
+    thread_.join();
+  }
+  threadStarted_ = false;
+  for (int i = 0; i < kBufCount; ++i) {
+    if (buffers_[i] != nullptr) {
+      free(buffers_[i]);
+      buffers_[i] = nullptr;
+    }
+  }
+}
+
+void SoundVoiceIn::workerLoop() {
+  bool ok = ensureBootstrapped();
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    bootstrapDone_ = true;
+    bootOk_ = ok;
+  }
+  cv_.notify_all();
+  if (!ok) {
+    return;
+  }
+
+  FrameCallback callback;
+  for (;;) {
+    bool doStart = false;
+    bool doStop = false;
+    bool doPoll = false;
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      if (quitting_) {
+        if (capturingWorker_) {
+          doStop = true;
+        } else {
+          break;
+        }
+      } else if (startPending_) {
+        startPending_ = false;
+        doStart = true;
+        callback = frameCb_;
+      } else if (stopPending_) {
+        stopPending_ = false;
+        doStop = true;
+      } else if (capturingWorker_) {
+        cv_.wait_for(lock, std::chrono::milliseconds(2));
+        if (quitting_) {
+          if (capturingWorker_) {
+            doStop = true;
+          } else {
+            break;
+          }
+        } else if (startPending_ || stopPending_) {
+          continue;
+        } else {
+          doPoll = true;
+        }
+      } else {
+        cv_.wait(lock, [this]() {
+          return quitting_ || startPending_ || stopPending_;
+        });
+        continue;
+      }
+    }
+
+    if (doStart) {
+      bool started = doStartCapture();
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        capturingWorker_ = started;
+        startOk_ = started;
+        startDone_ = true;
+      }
+      cv_.notify_all();
+    } else if (doStop) {
+      doStopCapture();
+      bool quitNow = false;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        capturingWorker_ = false;
+        stopDone_ = true;
+        quitNow = quitting_;
+      }
+      cv_.notify_all();
+      if (quitNow) {
+        break;
+      }
+    } else if (doPoll) {
+      pollMessages(callback);
+    }
+  }
+}
+
+void SoundVoiceIn::drainRx() {
+  if (!rcv_) {
+    return;
+  }
+  uint8_t tmp[kRingBytes];
+  while (rcv_(kPno, (unsigned short)sizeof(tmp), tmp, 1) == 1) {
+  }
+}
+
+void SoundVoiceIn::enableEcnrIfNeeded() {
+  ecnrEnabledByUs_ = false;
+  const char *env = getenv("AA_MIC_ECNR");
+  if (env != nullptr && *env != '\0' && strcmp(env, "0") == 0) {
+    logf("microphone: Sound ECNR disabled by AA_MIC_ECNR=0");
+    return;
+  }
+  if (!ecnrEnable_ || !ecnrIsEnabled_) {
+    logf("microphone: Sound ECNR API unavailable; continuing without ECNR");
+    return;
+  }
+  unsigned supported = 3;
+  if (ecnrIsSupported_ && ecnrIsSupported_(&supported) == 0) {
+    logf("microphone: Sound ECNR supported=%u", supported);
+    if (supported == 3) {
+      logf("microphone: Sound ECNR reports unsupported; continuing raw");
+      return;
+    }
+  }
+  unsigned mode = 3, param = 3;
+  if (ecnrIsEnabled_(&mode, &param) == 0 && mode <= 2 && param <= 2) {
+    logf("microphone: Sound ECNR already enabled (mode=%u param=%u)",
+         mode, param);
+    return;
+  }
+  int r = ecnrEnable_(1, 0);
+  if (r != 0) {
+    logf("microphone: Sound ECNR enable failed: %d", r);
+    return;
+  }
+  for (int i = 0; i < 60; ++i) {
+    usleep(10000);
+    mode = 3;
+    param = 3;
+    if (ecnrIsEnabled_(&mode, &param) == 0 && mode <= 2 && param <= 2) {
+      ecnrEnabledByUs_ = true;
+      logf("microphone: Sound ECNR active (mode=%u param=%u)", mode, param);
+      return;
+    }
+  }
+  logf("microphone: Sound ECNR enable timed out; using no-effect filter");
+}
+
+void SoundVoiceIn::disableEcnrIfOurs() {
+  if (!ecnrEnabledByUs_) {
+    return;
+  }
+  ecnrEnabledByUs_ = false;
+  if (!ecnrDisable_) {
+    return;
+  }
+  int r = ecnrDisable_();
+  logf("microphone: Sound ECNR disable -> %d", r);
+  if (ecnrIsEnabled_) {
+    for (int i = 0; i < 40; ++i) {
+      usleep(10000);
+      unsigned mode = 0, param = 0;
+      if (ecnrIsEnabled_(&mode, &param) == 0 && mode > 2 && param > 2) {
+        break;
+      }
+    }
+  }
+}
+
+bool SoundVoiceIn::doStartCapture() {
+  drainRx();
+  enableEcnrIfNeeded();
+
+  if (buffers_[0] == nullptr) {
+    for (int i = 0; i < kBufCount; ++i) {
+      buffers_[i] = static_cast<uint8_t *>(malloc(kBufBytes));
+      if (buffers_[i] == nullptr) {
+        logf("microphone: SoundVoiceIn buffer allocation failed");
+        disableEcnrIfOurs();
+        return false;
+      }
+      memset(buffers_[i], 0, kBufBytes);
+    }
+  }
+
+  unsigned dev = 0;
+  int r = getDev_(1, &dev);
+  if (r != 0) {
+    logf("microphone: Sound VoiceIn_GetDevID(1) failed: %d", r);
+    disableEcnrIfOurs();
+    return false;
+  }
+  devId_ = dev;
+  listId_ = 0;
+  curIndex_ = 0;
+  frames_ = 0;
+  addFailLogs_ = 0;
+  mismatchLogs_ = 0;
+
+  for (int i = 0; i < kBufCount; ++i) {
+    VinDesc desc;
+    desc.type = (i == 0) ? 0u : 1u;
+    desc.reserved = 0;
+    desc.buffer = buffers_[i];
+    desc.size = (unsigned)kBufBytes;
+    bufIds_[i] = 0xffff;
+    int rr = add_(kPno, &desc, &listId_, &bufIds_[i], devId_, kRate,
+                  kFmtPacked, 0, 0);
+    if (rr != 0) {
+      logf("microphone: Sound VoiceIn_AddBuffer[%d] failed: %d", i, rr);
+      if (listId_ != 0) {
+        vinStop_(listId_, devId_, 0, 0);
+      }
+      listId_ = 0;
+      disableEcnrIfOurs();
+      return false;
+    }
+  }
+
+  unsigned packed = (static_cast<unsigned>(listId_) << 16) | kPno;
+  r = vinStart_(packed, 0, devId_, 0, 0);
+  if (r != 0) {
+    logf("microphone: Sound VoiceIn_Start failed: %d", r);
+    if (listId_ != 0) {
+      vinStop_(listId_, devId_, 0, 0);
+    }
+    listId_ = 0;
+    disableEcnrIfOurs();
+    return false;
+  }
+
+  logf("microphone: Sound VoiceIn capture started (list=%u dev=%u, "
+       "16 kHz mono s16, %dx%zu B, ECNR %s)",
+       (unsigned)listId_, devId_, kBufCount, kBufBytes,
+       ecnrEnabledByUs_ ? "on" : (getenv("AA_MIC_ECNR") != nullptr &&
+                                  strcmp(getenv("AA_MIC_ECNR"), "0") == 0
+                                      ? "off"
+                                      : "not-active"));
+  return true;
+}
+
+void SoundVoiceIn::doStopCapture() {
+  if (listId_ != 0) {
+    int r = vinStop_(listId_, devId_, 0, 0);
+    logf("microphone: Sound VoiceIn_Stop -> %d", r);
+    listId_ = 0;
+  }
+  logf("microphone: Sound VoiceIn captured %lu frames", frames_);
+  frames_ = 0;
+  disableEcnrIfOurs();
+  drainRx();
+}
+
+void SoundVoiceIn::pollMessages(const FrameCallback &callback) {
+  uint8_t rbuf[kRingBytes];
+  for (int n = 0; n < 64; ++n) {
+    int rr = rcv_(kPno, (unsigned short)sizeof(rbuf), rbuf, 1);
+    if (rr != 1) {
+      break;
+    }
+    unsigned short cmd = (unsigned short)(rbuf[8] | (rbuf[9] << 8));
+    if (cmd != 0xbe01u) {
+      /* 0xbe02 / ECNR notices (0xdf01/0xdf02) are not PCM. */
+      continue;
+    }
+    unsigned short lid = (unsigned short)(rbuf[0x10] | (rbuf[0x11] << 8));
+    unsigned short bid = (unsigned short)(rbuf[0x12] | (rbuf[0x13] << 8));
+    if (curIndex_ < 0 || curIndex_ >= kBufCount || lid != listId_ ||
+        bid != bufIds_[curIndex_]) {
+      if (mismatchLogs_++ < 3) {
+        logf("microphone: Sound VoiceIn mismatch list=0x%04x/0x%04x "
+             "buf=0x%04x idx=%d expect=0x%04x",
+             lid, (unsigned)listId_, bid, curIndex_,
+             (curIndex_ >= 0 && curIndex_ < kBufCount)
+                 ? (unsigned)bufIds_[curIndex_]
+                 : 0xffffu);
+      }
+      continue;
+    }
+    int idx = curIndex_;
+    if (callback) {
+      callback(buffers_[idx], kBufBytes);
+    }
+    if (++frames_ == 1) {
+      logf("microphone: Sound VoiceIn first frame (%zu bytes)", kBufBytes);
+    }
+    VinDesc desc;
+    desc.type = 1;
+    desc.reserved = 0;
+    desc.buffer = buffers_[idx];
+    desc.size = (unsigned)kBufBytes;
+    int r = add_(kPno, &desc, &listId_, &bufIds_[idx], devId_, kRate,
+                kFmtPacked, 0, 0);
+    if (r != 0) {
+      if (addFailLogs_++ < 3) {
+        logf("microphone: Sound VoiceIn re-add[%d] failed: %d", idx, r);
+      }
+    }
+    curIndex_ = (idx + 1) % kBufCount;
+  }
+}
+
+/*
  * Microphone source channel (ChannelId::MEDIA_SOURCE_MICROPHONE).
  *
  * The phone opens this channel only when a voice session is active (for
@@ -1586,16 +2143,19 @@ class AcuaTouchSource
  * and ACK indications.
  *
  * Capture source selection:
+ *   default              Sound.exe VoiceIn/ECNR capture (Sound service)
+ *   AA_MIC_RAW=1         bypass Sound and read ALSA pcmC0D0c directly
+ *   AA_MIC_ECNR=0        keep Sound VoiceIn but do not enable its ECNR
  *   AA_MIC_FILE=<path>   stream raw 16 kHz mono S16LE PCM from a file
  *                        (synthetic bench source; continuous silence after
  *                        EOF unless AA_MIC_FILE_LOOP=1)
- *   AA_MIC_DEVICE=...    ALSA capture device: "preferred" or "card,dev"
+ *   AA_MIC_DEVICE=...    ALSA fallback device: "preferred" or "card,dev"
  *                        (default 0,0 / pcmPreferredc on this target)
  *
- * Audio is captured on a dedicated thread into a small bounded ring.  The
- * asio microphone strand drains complete 20 ms frames according to the
- * phone's max_unacked window, dropping stale queued audio if the phone
- * stops acknowledging rather than letting latency grow without bound.
+ * Audio is captured into a bounded ring.  The asio microphone strand
+ * drains complete 20 ms frames according to the phone's max_unacked window,
+ * dropping stale queued audio if the phone stops acknowledging rather than
+ * letting latency grow without bound.
  */
 class MicrophoneSource
     : public aasdk::channel::mediasource::IMediaSourceServiceEventHandler,
@@ -1603,8 +2163,9 @@ class MicrophoneSource
  public:
   MicrophoneSource(boost::asio::io_service &ioService,
                    boost::asio::io_service::strand &strand,
-                   aasdk::messenger::IMessenger::Pointer messenger)
-      : strand_(strand), timer_(ioService) {
+                   aasdk::messenger::IMessenger::Pointer messenger,
+                   std::shared_ptr<SoundVoiceIn> voiceIn)
+      : strand_(strand), timer_(ioService), voiceIn_(std::move(voiceIn)) {
     service_ =
         std::make_shared<aasdk::channel::mediasource::MediaSourceService>(
             strand_, messenger,
@@ -1739,7 +2300,7 @@ class MicrophoneSource
 
  private:
   static constexpr size_t kFrameBytes = 640;  /* 20 ms at 16 kHz mono s16 */
-  static constexpr int kRingFrames = 8;       /* ~160 ms */
+  static constexpr int kRingFrames = 32;      /* ~640 ms; absorbs Sound bursts */
 
   void sendOpenResponse(int status) {
     aap_protobuf::service::media::source::message::MicrophoneResponse response;
@@ -1854,7 +2415,34 @@ class MicrophoneSource
 
   bool startCapture() {
     stopCapture();
+    useVoiceIn_ = false;
     const char *filePath = getenv("AA_MIC_FILE");
+    if ((filePath == nullptr || *filePath == '\0') &&
+        getenv("AA_MIC_RAW") == nullptr && voiceIn_) {
+      {
+        std::lock_guard<std::mutex> lock(ringMutex_);
+        ringHead_ = 0;
+        ringCount_ = 0;
+      }
+      std::weak_ptr<MicrophoneSource> weak = weak_from_this();
+      bool ok = voiceIn_->startCapture(
+          [weak](const uint8_t *data, size_t bytes) {
+            auto self = weak.lock();
+            if (!self) {
+              return;
+            }
+            size_t off = 0;
+            while (off + kFrameBytes <= bytes) {
+              self->pushFrame(data + off);
+              off += kFrameBytes;
+            }
+          });
+      if (ok) {
+        useVoiceIn_ = true;
+        return true;
+      }
+      logf("microphone: Sound VoiceIn unavailable; falling back to raw ALSA");
+    }
     useFile_ = false;
     fileFd_ = -1;
     if (filePath != nullptr && *filePath != '\0') {
@@ -1984,6 +2572,12 @@ class MicrophoneSource
   }
 
   void stopCapture() {
+    if (useVoiceIn_) {
+      useVoiceIn_ = false;
+      if (voiceIn_) {
+        voiceIn_->stopCapture();
+      }
+    }
     captureStop_.store(true);
     if (captureThread_.joinable() &&
         captureThread_.get_id() != std::this_thread::get_id()) {
@@ -2099,6 +2693,7 @@ class MicrophoneSource
 
   boost::asio::io_service::strand &strand_;
   boost::asio::deadline_timer timer_;
+  std::shared_ptr<SoundVoiceIn> voiceIn_;
   aasdk::channel::mediasource::IMediaSourceService::Pointer service_;
 
   bool open_ = false;
@@ -2110,6 +2705,7 @@ class MicrophoneSource
   int dev_ = 0;
   bool usePreferred_ = false;
   bool useFile_ = false;
+  bool useVoiceIn_ = false;
   bool loopFile_ = false;
   int fileFd_ = -1;
   snd_pcm_t *pcm_ = nullptr;
@@ -2934,10 +3530,12 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
  public:
   Session(aasdk::usb::IUSBWrapper &usbWrapper, boost::asio::io_service &ioService,
           std::shared_ptr<AcuaTouchSource> touchService,
+          std::shared_ptr<SoundVoiceIn> voiceIn,
           std::shared_ptr<ConnectionState> connection)
       : usbWrapper_(usbWrapper),
         ioService_(ioService),
         touchService_(std::move(touchService)),
+        voiceIn_(std::move(voiceIn)),
         connection_(std::move(connection)),
         controlStrand_(ioService),
         sensorStrand_(ioService),
@@ -3090,7 +3688,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
             inputStrand_, ioService_, inputSource_);
       }
       microphoneSource_ = std::make_shared<MicrophoneSource>(
-          ioService_, microphoneStrand_, messenger_);
+          ioService_, microphoneStrand_, messenger_, voiceIn_);
       mediaPlayback_ =
           std::make_shared<MediaPlayback>(playbackStrand_, messenger_);
     } catch (const std::exception &e) {
@@ -3682,6 +4280,7 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
   aasdk::usb::IUSBWrapper &usbWrapper_;
   boost::asio::io_service &ioService_;
   std::shared_ptr<AcuaTouchSource> touchService_;
+  std::shared_ptr<SoundVoiceIn> voiceIn_;
   std::shared_ptr<ConnectionState> connection_;
   std::atomic<bool> stopping_{false};
   bool touchAttached_ = false;
@@ -3867,6 +4466,7 @@ int main(int argc, char **argv) {
   if (!touchService->start()) {
     logf("touch: failed to start ACUA service");
   }
+  auto voiceIn = std::make_shared<SoundVoiceIn>();
 
   /* URB completions are delivered from libusb_handle_events(). */
   std::thread usbThread([context]() {
@@ -4049,7 +4649,7 @@ int main(int argc, char **argv) {
 
     logf("hub: AOAP device ready");
     auto newSession = std::make_shared<Session>(
-        usbWrapper, ioService, touchService, newConnection);
+        usbWrapper, ioService, touchService, voiceIn, newConnection);
     if (!newSession->start(std::move(handle))) {
       logf("session: setup failed; retrying USB discovery");
       clearActiveConnection(newConnection);
@@ -4109,6 +4709,8 @@ int main(int argc, char **argv) {
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
+  voiceIn->shutdown();
+  logf("shutdown: Sound VoiceIn stopped");
   touchService->stop();
 
   work.reset();

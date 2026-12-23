@@ -2899,12 +2899,16 @@ struct AudioFormat {
  * the device falls behind, the oldest audio is dropped instead of stalling the
  * protocol path.
  *
- * Default device is card 1, device 1 (SW MIX PCM): card 1 is the master
- * playback McASP on this unit, and its software mixer lets media and guidance
- * play concurrently on separate subchannels.  Card 0 (mcasp=2) is a slave
- * capture port in the boot configuration and cannot clock playback.
- * AA_AUDIO_DEVICE=card,dev overrides the pair; AA_AUDIO_DEVICE=preferred uses
- * snd_pcm_open_preferred().
+ * Default device is card 1, device 1 (SW MIX PCM).  This is the stock
+ * mcasp_card PCM 3 output path used by VGuide BASIC_F/BASIC_R guidance and
+ * backed by the same hardware PCM as VoiceTransfer's HFP downlink (card 1,
+ * dev 0), so AA media/guidance is on the speaker path included in the stock
+ * microphone/ECNR reference.  The SW mixer also lets media and guidance play
+ * concurrently on separate subchannels.  Card 0 (mcasp=2) is the RX-only
+ * microphone/reference capture port and cannot clock playback; pcmPreferredp
+ * points to card 0 dev 1 and is not usable on this unit.
+ * AA_AUDIO_DEVICE=card,dev overrides the pair.  AA_AUDIO_DEVICE=preferred is
+ * accepted for compatibility but falls back to the known-good card 1/dev 1.
  */
 class AudioOutput {
  public:
@@ -2915,7 +2919,6 @@ class AudioOutput {
         frameBytes_(initial.channels * 2),
         card_(1),
         dev_(1),
-        usePreferred_(false),
         pcm_(nullptr),
         fd_(-1),
         fragBytes_(0),
@@ -3029,7 +3032,10 @@ class AudioOutput {
       return;
     }
     if (strcmp(env, "preferred") == 0) {
-      usePreferred_ = true;
+      /* QNX's pcmPreferredp aliases card 0 dev 1 (RX-only MCASP2).  Its SW
+       * MIX accepts writes but never reaches the speaker/reference path. */
+      logf("%s: AA_AUDIO_DEVICE=preferred points to RX-only card 0 dev 1; "
+           "using card 1 dev 1", tag_);
       return;
     }
     int card = 0;
@@ -3037,7 +3043,6 @@ class AudioOutput {
     if (sscanf(env, "%d,%d", &card, &dev) == 2 && card >= 0 && dev >= 0) {
       card_ = card;
       dev_ = dev;
-      usePreferred_ = false;
     } else {
       logf("%s: bad AA_AUDIO_DEVICE='%s' (expected preferred or card,dev)",
            tag_, env);
@@ -3057,12 +3062,7 @@ class AudioOutput {
     snd_pcm_t *pcm = nullptr;
     int card = card_;
     int dev = dev_;
-    int r;
-    if (usePreferred_) {
-      r = snd_pcm_open_preferred(&pcm, &card, &dev, SND_PCM_OPEN_PLAYBACK);
-    } else {
-      r = snd_pcm_open(&pcm, card, dev, SND_PCM_OPEN_PLAYBACK);
-    }
+    int r = snd_pcm_open(&pcm, card, dev, SND_PCM_OPEN_PLAYBACK);
     if (r < 0) {
       logf("%s: open card=%d dev=%d failed: %s (%d)", tag_, card, dev,
            snd_strerror(r), r);
@@ -3152,9 +3152,9 @@ class AudioOutput {
     openedRate_ = setup.format.rate > 0 ? setup.format.rate : rate;
     openedChannels_ = setup.format.voices > 0 ? setup.format.voices : channels;
     openEpoch_ = epoch;
-    logf("%s: opened card %d dev %d%s %d Hz %d ch frag %d frags %d",
-         tag_, card, dev, usePreferred_ ? " (preferred)" : "",
-         openedRate_, openedChannels_, fragBytes_, setup.buf.block.frags);
+    logf("%s: opened card %d dev %d %d Hz %d ch frag %d frags %d",
+         tag_, card, dev, openedRate_, openedChannels_, fragBytes_,
+         setup.buf.block.frags);
     return true;
   }
 
@@ -3331,7 +3331,6 @@ class AudioOutput {
 
   int card_;
   int dev_;
-  bool usePreferred_;
 
   snd_pcm_t *pcm_;
   int fd_;

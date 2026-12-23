@@ -35,6 +35,9 @@ class ScreenVideo {
   /* Feeds Annex-B H.264 bytes (codec config or media frames). */
   void feed(const uint8_t *data, size_t size);
 
+  /* Hide/show the existing window without losing decoder state. */
+  bool setVisible(bool visible);
+
   /* Destroys the window and the decoder. */
   void shutdown();
 

@@ -675,6 +675,19 @@ void ScreenVideo::present(const uint8_t *y, const uint8_t *u, const uint8_t *v,
   }
 }
 
+bool ScreenVideo::setVisible(bool visible) {
+  if (window_ == nullptr) {
+    return false;
+  }
+  int vis = visible ? 1 : 0;
+  if (screen_set_window_property_iv((screen_window_t)window_,
+                                    SCREEN_PROPERTY_VISIBLE, &vis) != 0) {
+    logv("set VISIBLE(%d) failed: errno %d", vis, errno);
+    return false;
+  }
+  return true;
+}
+
 void ScreenVideo::shutdown() {
   if (decoder_ != nullptr) {
     ivd_delete_ip_t delIp;

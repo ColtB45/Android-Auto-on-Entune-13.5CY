@@ -136,9 +136,14 @@ namespace {
 
 std::atomic<bool> g_running(true);
 std::atomic<bool> g_usbRunning(true);
+volatile sig_atomic_t g_resumeRequested = 0;
 
 void onSignal(int) {
   g_running.store(false);
+}
+
+void onResumeSignal(int) {
+  g_resumeRequested = 1;
 }
 
 /* Single fprintf per line so concurrent strands cannot interleave. */
@@ -199,6 +204,12 @@ struct ConnectionState {
   bool disconnected = false;
   std::string reason;
 
+  /* Projection UI requests from the phone (video focus native/projected). */
+  bool haveProjectionState = false;
+  bool projectionActive = false;
+  std::string projectionReason;
+  uint64_t projectionRevision = 0;
+
   void notifyDisconnected(const char *why) {
     {
       std::lock_guard<std::mutex> lock(mutex);
@@ -206,6 +217,20 @@ struct ConnectionState {
         reason = why != nullptr ? why : "";
       }
       disconnected = true;
+    }
+    cv.notify_all();
+  }
+
+  void notifyProjection(bool active, const char *why) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (haveProjectionState && projectionActive == active) {
+        return;
+      }
+      haveProjectionState = true;
+      projectionActive = active;
+      projectionReason = why != nullptr ? why : "";
+      ++projectionRevision;
     }
     cv.notify_all();
   }
@@ -228,14 +253,18 @@ class VideoSink
       public std::enable_shared_from_this<VideoSink> {
  public:
   VideoSink(boost::asio::io_service::strand &strand,
-            aasdk::messenger::IMessenger::Pointer messenger)
+            aasdk::messenger::IMessenger::Pointer messenger,
+            std::shared_ptr<ConnectionState> connection)
       : strand_(strand),
         frames_(0),
         sessionId_(0),
         file_(nullptr),
         capture_(getenv("AA_CAPTURE") != nullptr),
         videoStarted_(false),
-        stopped_(false) {
+        videoVisible_(false),
+        focusProjected_(true),
+        stopped_(false),
+        connection_(std::move(connection)) {
     service_ = std::make_shared<
         aasdk::channel::mediasink::video::VideoMediaSinkService>(
         strand_, messenger, aasdk::messenger::ChannelId::MEDIA_SINK_VIDEO);
@@ -249,8 +278,22 @@ class VideoSink
    * Called on the asio thread during session teardown. */
   void stop() {
     stopped_ = true;
+    focusProjected_ = false;
     closeFile();
     video_.shutdown();
+    videoStarted_ = false;
+    videoVisible_ = false;
+  }
+
+  /* Head-unit-initiated re-entry after the phone moved focus to native UI.
+   * An unsolicited VIDEO_FOCUS_PROJECTED indication asks the phone to send
+   * projected focus and restart video without reconnecting USB. */
+  void requestProjectedFocus() {
+    if (stopped_) {
+      return;
+    }
+    logf("video: requesting projected focus from phone");
+    sendProjectedFocus();
   }
 
   /*
@@ -264,7 +307,10 @@ class VideoSink
     }
     videoStarted_ = true;
     if (!video_.init(kDisplayWidth, kDisplayHeight)) {
+      videoVisible_ = false;
       logf("video: display init failed; frames will be dropped");
+    } else {
+      videoVisible_ = true;
     }
   }
 
@@ -350,6 +396,15 @@ class VideoSink
          (unsigned)indication.configuration_index());
 
     /*
+     * A phone that accepted an unsolicited projected-focus request may
+     * jump straight to Start without another focus request.  Treat Start
+     * as projection active so touch is re-attached on re-entry.
+     */
+    focusProjected_ = true;
+    showVideo("video start");
+    notifyProjection(true, "video start");
+
+    /*
      * Focus was already announced right after the Config response, so
      * there is nothing to send here: the DHU does not emit a second
      * focus notification when the phone starts the stream either.
@@ -360,7 +415,9 @@ class VideoSink
   void onMediaChannelStopIndication(
       const aap_protobuf::service::media::shared::message::Stop &) override {
     logf("video: stop indication after %d frames", frames_);
-    closeFile();
+    focusProjected_ = false;
+    teardownVideo("video stop");
+    notifyProjection(false, "video stop");
     service_->receive(shared_from_this());
   }
 
@@ -368,6 +425,11 @@ class VideoSink
       aasdk::messenger::Timestamp::ValueType timestamp,
       const aasdk::common::DataConstBuffer &buffer) override {
     if (stopped_) {
+      return;
+    }
+    if (!focusProjected_) {
+      sendAck();
+      service_->receive(shared_from_this());
       return;
     }
     ++frames_;
@@ -380,6 +442,10 @@ class VideoSink
     writeFrame(buffer);
 
     ensureVideo();
+    if (!videoVisible_) {
+      showVideo("video frame");
+      notifyProjection(true, "video frame");
+    }
     if (buffer.size > 0) {
       video_.feed(buffer.cdata, buffer.size);
     }
@@ -395,9 +461,19 @@ class VideoSink
       return;
     }
     logf("video: codec config %zu bytes", buffer.size);
+    if (!focusProjected_) {
+      sendAck();
+      service_->receive(shared_from_this());
+      return;
+    }
+    notifyProjection(true, "video config");
     writeFrame(buffer);
 
     ensureVideo();
+    if (!videoVisible_) {
+      showVideo("video config");
+      notifyProjection(true, "video config");
+    }
     if (buffer.size > 0) {
       video_.feed(buffer.cdata, buffer.size);
     }
@@ -413,7 +489,8 @@ class VideoSink
   void onVideoFocusRequest(
       const aap_protobuf::service::media::video::message::
           VideoFocusRequestNotification &request) override {
-    logf("video: focus request mode %d reason %d", (int)request.mode(),
+    const int mode = (int)request.mode();
+    logf("video: focus request mode %d reason %d", mode,
          (int)request.reason());
 
     aap_protobuf::service::media::video::message::VideoFocusNotification focus;
@@ -427,15 +504,70 @@ class VideoSink
                   });
     service_->sendVideoFocusIndication(focus, std::move(promise));
 
+    if (mode ==
+            aap_protobuf::service::media::video::message::
+                VIDEO_FOCUS_PROJECTED ||
+        mode ==
+            aap_protobuf::service::media::video::message::
+                VIDEO_FOCUS_PROJECTED_NO_INPUT_FOCUS) {
+      focusProjected_ = true;
+      showVideo("video focus projected");
+      notifyProjection(true, "video focus projected");
+    } else if (mode ==
+                   aap_protobuf::service::media::video::message::
+                       VIDEO_FOCUS_NATIVE ||
+               mode ==
+                   aap_protobuf::service::media::video::message::
+                       VIDEO_FOCUS_NATIVE_TRANSIENT) {
+      focusProjected_ = false;
+      hideVideo("video focus native");
+      notifyProjection(false, "video focus native");
+    }
+
     service_->receive(shared_from_this());
   }
 
   void onChannelError(const aasdk::error::Error &e) override {
     logf("video: channel error: %s", e.what());
-    closeFile();
+    focusProjected_ = false;
+    teardownVideo("video channel error");
+    notifyProjection(false, "video channel error");
   }
 
  private:
+  void notifyProjection(bool active, const char *why) {
+    if (connection_) {
+      connection_->notifyProjection(active, why);
+    }
+  }
+
+  void showVideo(const char *why) {
+    if (videoStarted_ && video_.ready() && !videoVisible_) {
+      logf("video: showing projection window (%s)", why);
+      if (video_.setVisible(true)) {
+        videoVisible_ = true;
+      }
+    }
+  }
+
+  void hideVideo(const char *why) {
+    if (videoStarted_ && video_.ready() && videoVisible_) {
+      logf("video: hiding projection window (%s)", why);
+      if (video_.setVisible(false)) {
+        videoVisible_ = false;
+      }
+    }
+  }
+
+  void teardownVideo(const char *why) {
+    closeFile();
+    if (videoStarted_ || video_.ready()) {
+      logf("video: resetting projection pipeline (%s)", why);
+      video_.shutdown();
+    }
+    videoStarted_ = false;
+    videoVisible_ = false;
+  }
   /*
    * `Ack.ack` is a credit count, not a frame counter: with
    * max_unacked = 1 the head unit grants one credit per message and the
@@ -491,7 +623,10 @@ class VideoSink
   FILE *file_;
   bool capture_;
   bool videoStarted_;
+  bool videoVisible_;
+  bool focusProjected_;
   bool stopped_;
+  std::shared_ptr<ConnectionState> connection_;
   aa::ScreenVideo video_;
 };
 
@@ -3580,6 +3715,46 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     stopInput();
   }
 
+  /* Suspend only the projected UI: the USB/control session stays alive so
+   * the phone can later request projected focus again without replugging. */
+  void suspendProjectionUi() {
+    if (!touchAttached_) {
+      logf("session: projection suspended; native UI already active");
+      return;
+    }
+    stopInput();
+    logf("session: projection suspended; native UI and touch restored");
+  }
+
+  bool attachTouch() {
+    if (touchCommands_ || !touchService_ || !inputSource_) {
+      return false;
+    }
+    touchService_->attach(inputStrand_, inputSource_);
+    touchAttached_ = true;
+    return true;
+  }
+
+  void resumeProjectionUi() {
+    if (touchCommands_) {
+      logf("session: projection resumed (touch command mode)");
+      return;
+    }
+    if (!touchAttached_ && attachTouch()) {
+      logf("session: projection resumed; retaking touch");
+    }
+  }
+
+  /* Ask the still-connected phone to return from native UI to projection. */
+  void requestProjectedFocus() {
+    auto self = shared_from_this();
+    videoStrand_.post([self]() {
+      if (self->videoSink_) {
+        self->videoSink_->requestProjectedFocus();
+      }
+    });
+  }
+
   /* Stop video, audio, timers and USB transfers on the asio thread. */
   void shutdownIo() {
     std::mutex m;
@@ -3672,7 +3847,8 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
               controlStrand_, messenger_);
 
       sensorSource_ = std::make_shared<SensorSource>(sensorStrand_, messenger_);
-      videoSink_ = std::make_shared<VideoSink>(videoStrand_, messenger_);
+      videoSink_ = std::make_shared<VideoSink>(videoStrand_, messenger_,
+                                              connection_);
       audioSink_ = std::make_shared<AudioSink>(
           audioStrand_, messenger_,
           aasdk::messenger::ChannelId::MEDIA_SINK_MEDIA_AUDIO, "audio",
@@ -3924,7 +4100,24 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
       const aap_protobuf::service::control::message::ByeByeRequest &request)
       override {
     logf("phone sent bye-bye (reason %d)", (int)request.reason());
-    controlChannel_->receive(shared_from_this());
+
+    aap_protobuf::service::control::message::ByeByeResponse response;
+    auto self = shared_from_this();
+    auto promise = aasdk::channel::SendPromise::defer(controlStrand_);
+    promise->then(
+        [this, self]() {
+          logf("bye-bye response sent");
+          if (!stopping_.load() && connection_) {
+            connection_->notifyDisconnected("phone bye-bye");
+          }
+        },
+        [this, self](const aasdk::error::Error &e) {
+          logf("bye-bye response failed: %s", e.what());
+          if (!stopping_.load() && connection_) {
+            connection_->notifyDisconnected("phone bye-bye");
+          }
+        });
+    controlChannel_->sendShutdownResponse(response, std::move(promise));
   }
 
   void onByeByeResponse(
@@ -4177,9 +4370,8 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     inputSource_->start();
     if (touchCommands_) {
       touchCommands_->start();
-    } else if (touchService_) {
-      touchService_->attach(inputStrand_, inputSource_);
-      touchAttached_ = true;
+    } else {
+      attachTouch();
     }
     microphoneSource_->start();
     mediaPlayback_->start();
@@ -4420,6 +4612,7 @@ int main(int argc, char **argv) {
 
   signal(SIGINT, onSignal);
   signal(SIGTERM, onSignal);
+  signal(SIGUSR2, onResumeSignal);
 
   /*
    * AA_LOG_DEBUG=1 turns on aasdk's own debug logging.  The messenger
@@ -4532,6 +4725,7 @@ int main(int argc, char **argv) {
 
   std::shared_ptr<Session> session;
   std::shared_ptr<ConnectionState> connection;
+  uint64_t seenProjectionRevision = 0;
   auto delivery = std::make_shared<HubDelivery>();
 
   armHub(delivery);
@@ -4540,54 +4734,84 @@ int main(int argc, char **argv) {
   while (g_running.load()) {
     pruneRetired(false);
 
+    if (g_resumeRequested) {
+      g_resumeRequested = 0;
+      if (session) {
+        logf("resume: projected focus requested (SIGUSR2)");
+        session->requestProjectedFocus();
+      } else {
+        logf("resume: SIGUSR2 with no active Android Auto session");
+      }
+    }
+
     if (session) {
       bool disconnected = false;
+      bool projectionChanged = false;
+      bool projected = false;
       std::string reason;
+      std::string projectionReason;
       {
         std::unique_lock<std::mutex> lock(connection->mutex);
-        connection->cv.wait_for(lock, std::chrono::milliseconds(200),
-                                [&]() {
-                                  return connection->disconnected ||
-                                         !g_running.load();
-                                });
+        connection->cv.wait_for(
+            lock, std::chrono::milliseconds(200), [&]() {
+              return connection->disconnected || !g_running.load() ||
+                     connection->projectionRevision != seenProjectionRevision;
+            });
         if (connection->disconnected) {
           disconnected = true;
           reason = connection->reason;
+        }
+        if (connection->projectionRevision != seenProjectionRevision) {
+          seenProjectionRevision = connection->projectionRevision;
+          projectionChanged = true;
+          projected = connection->projectionActive;
+          projectionReason = connection->projectionReason;
         }
       }
       if (!g_running.load()) {
         break;
       }
-      if (!disconnected) {
+      if (disconnected) {
+        logf("session: phone disconnected (%s)",
+             reason.empty() ? "unknown" : reason.c_str());
+        clearActiveConnection(connection);
+        session->beginShutdown();
+        logf("session: native UI and touch restored");
+        session->shutdownIo();
+        logf("session: I/O stopped; waiting for next phone");
+
+        retired.push_back({session, std::chrono::steady_clock::now()});
+        session.reset();
+        connection.reset();
+        seenProjectionRevision = 0;
+
+        /*
+         * Let the io-usb DEVICE_LEFT event mark the removed device before
+         * re-arming: an unplug often surfaces first as a bulk transfer error,
+         * and immediate LIBUSB_HOTPLUG_ENUMERATE would otherwise re-open the
+         * dying device for a doomed handshake.
+         */
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+        /* Re-register the hub watcher (LIBUSB_HOTPLUG_ENUMERATE catches a
+         * phone that was already plugged back in while we were tearing
+         * down). */
+        hub->cancel();
+        delivery = std::make_shared<HubDelivery>();
+        armHub(delivery);
+        logf("waiting for an Android Auto phone on the USB port");
         continue;
       }
-
-      logf("session: phone disconnected (%s)",
-           reason.empty() ? "unknown" : reason.c_str());
-      clearActiveConnection(connection);
-      session->beginShutdown();
-      logf("session: native UI and touch restored");
-      session->shutdownIo();
-      logf("session: I/O stopped; waiting for next phone");
-
-      retired.push_back({session, std::chrono::steady_clock::now()});
-      session.reset();
-      connection.reset();
-
-      /*
-       * Let the io-usb DEVICE_LEFT event mark the removed device before
-       * re-arming: an unplug often surfaces first as a bulk transfer error,
-       * and immediate LIBUSB_HOTPLUG_ENUMERATE would otherwise re-open the
-       * dying device for a doomed handshake.
-       */
-      std::this_thread::sleep_for(std::chrono::milliseconds(250));
-
-      /* Re-register the hub watcher (LIBUSB_HOTPLUG_ENUMERATE catches a phone
-       * that was already plugged back in while we were tearing down). */
-      hub->cancel();
-      delivery = std::make_shared<HubDelivery>();
-      armHub(delivery);
-      logf("waiting for an Android Auto phone on the USB port");
+      if (projectionChanged) {
+        if (projected) {
+          logf("session: projection active (%s)", projectionReason.c_str());
+          session->resumeProjectionUi();
+        } else {
+          logf("session: projection suspended (%s)",
+               projectionReason.c_str());
+          session->suspendProjectionUi();
+        }
+      }
       continue;
     }
 
@@ -4666,6 +4890,7 @@ int main(int argc, char **argv) {
 
     session = std::move(newSession);
     connection = std::move(newConnection);
+    seenProjectionRevision = 0;
   }
 
   logf("shutting down");

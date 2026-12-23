@@ -80,3 +80,18 @@ arbitrary offset in a decrypted AA frame, which compiles to unaligned
 cd third_party/aasdk
 patch -p1 < ../../Android-Auto-on-Entune-13.5CY/scripts/patches/aasdk-timestamp-unaligned-load.patch
 ```
+
+## `aasdk-microphone-response-id.patch`
+
+Applies to `third_party/aasdk`.
+
+`MediaSourceService::sendMicrophoneOpenResponse()` used the
+`MEDIA_MESSAGE_MICROPHONE_REQUEST` message ID (`32773`) instead of
+`MEDIA_MESSAGE_MICROPHONE_RESPONSE` (`32774`), so the phone could not parse
+the head unit's microphone open/close response. The response now uses the
+correct ID.
+
+```sh
+cd third_party/aasdk
+patch -p1 < ../../Android-Auto-on-Entune-13.5CY/scripts/patches/aasdk-microphone-response-id.patch
+```

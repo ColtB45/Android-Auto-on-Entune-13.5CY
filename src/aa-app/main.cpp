@@ -1579,24 +1579,49 @@ class AcuaTouchSource
 /*
  * Microphone source channel (ChannelId::MEDIA_SOURCE_MICROPHONE).
  *
- * The phone will not start projection unless the head unit advertises a
- * microphone, so this channel is mandatory.  We accept the open and the
- * setup request but never send audio: voice input is not wired up yet.
+ * The phone opens this channel only when a voice session is active (for
+ * example after its own "Hey Google"/"OK Google" hotword detector fires).
+ * We capture 16 kHz mono S16LE PCM, send it upstream in 20 ms frames with
+ * the AV_MEDIA_WITH_TIMESTAMP header, and honour the phone's credit window
+ * and ACK indications.
+ *
+ * Capture source selection:
+ *   AA_MIC_FILE=<path>   stream raw 16 kHz mono S16LE PCM from a file
+ *                        (synthetic bench source; continuous silence after
+ *                        EOF unless AA_MIC_FILE_LOOP=1)
+ *   AA_MIC_DEVICE=...    ALSA capture device: "preferred" or "card,dev"
+ *                        (default 0,0 / pcmPreferredc on this target)
+ *
+ * Audio is captured on a dedicated thread into a small bounded ring.  The
+ * asio microphone strand drains complete 20 ms frames according to the
+ * phone's max_unacked window, dropping stale queued audio if the phone
+ * stops acknowledging rather than letting latency grow without bound.
  */
 class MicrophoneSource
     : public aasdk::channel::mediasource::IMediaSourceServiceEventHandler,
       public std::enable_shared_from_this<MicrophoneSource> {
  public:
-  MicrophoneSource(boost::asio::io_service::strand &strand,
+  MicrophoneSource(boost::asio::io_service &ioService,
+                   boost::asio::io_service::strand &strand,
                    aasdk::messenger::IMessenger::Pointer messenger)
-      : strand_(strand) {
+      : strand_(strand), timer_(ioService) {
     service_ =
         std::make_shared<aasdk::channel::mediasource::MediaSourceService>(
             strand_, messenger,
             aasdk::messenger::ChannelId::MEDIA_SOURCE_MICROPHONE);
   }
 
+  ~MicrophoneSource() { stop(); }
+
   void start() { service_->receive(shared_from_this()); }
+
+  void stop() {
+    open_ = false;
+    unacked_ = 0;
+    maxUnacked_ = 1;
+    timer_.cancel();
+    stopCapture();
+  }
 
   void onChannelOpenRequest(
       const aap_protobuf::service::control::message::ChannelOpenRequest
@@ -1641,35 +1666,461 @@ class MicrophoneSource
   void onMediaSourceOpenRequest(
       const aap_protobuf::service::media::source::message::MicrophoneRequest
           &request) override {
-    logf("microphone: request open=%d", (int)request.open());
+    logf("microphone: request open=%d anc=%d ec=%d max_unacked=%d",
+         (int)request.open(), (int)request.anc_enabled(),
+         (int)request.ec_enabled(),
+         request.has_max_unacked() ? (int)request.max_unacked() : -1);
 
-    aap_protobuf::service::media::source::message::MicrophoneResponse
-        response;
-    response.set_status(0);
-    response.set_session_id(0);
+    if (!request.open()) {
+      open_ = false;
+      unacked_ = 0;
+      maxUnacked_ = 1;
+      timer_.cancel();
+      stopCapture();
+      sendOpenResponse(0);
+      service_->receive(shared_from_this());
+      return;
+    }
 
-    auto promise = aasdk::channel::SendPromise::defer(strand_);
-    promise->then([]() { logf("microphone: response sent"); },
-                  [](const aasdk::error::Error &e) {
-                    logf("microphone: response failed: %s", e.what());
-                  });
-    service_->sendMicrophoneOpenResponse(response, std::move(promise));
+    /* A repeated OPEN replaces the prior capture generation. */
+    open_ = false;
+    timer_.cancel();
+    stopCapture();
+    unacked_ = 0;
+    maxUnacked_ = 1;
+    int requested = request.has_max_unacked() ? request.max_unacked() : 1;
+    if (requested < 1) {
+      requested = 1;
+    } else if (requested > 24) {
+      requested = 24;
+    }
+    maxUnacked_ = requested;
 
+    if (!startCapture()) {
+      logf("microphone: capture open failed");
+      sendOpenResponse(1);
+      service_->receive(shared_from_this());
+      return;
+    }
+
+    open_ = true;
+    sendOpenResponse(0);
     service_->receive(shared_from_this());
   }
 
   void onMediaChannelAckIndication(
-      const aap_protobuf::service::media::source::message::Ack &) override {
+      const aap_protobuf::service::media::source::message::Ack &ack) override {
+    if (ack.session_id() != sessionId_) {
+      vlogf("microphone: ack for other session %d", (int)ack.session_id());
+    } else if (unacked_ > 0) {
+      uint32_t count = 0;
+      if (ack.receive_timestamp_ns_size() > 0) {
+        count = (uint32_t)ack.receive_timestamp_ns_size();
+      } else if (ack.has_ack()) {
+        count = ack.ack();
+      }
+      if (count > 0) {
+        uint32_t dec = std::min<uint32_t>(count, (uint32_t)unacked_);
+        unacked_ -= (int)dec;
+        if (open_ && unacked_ < maxUnacked_) {
+          pump();
+        }
+      }
+    }
     service_->receive(shared_from_this());
   }
 
   void onChannelError(const aasdk::error::Error &e) override {
     logf("microphone: channel error: %s", e.what());
+    open_ = false;
+    timer_.cancel();
+    stopCapture();
   }
 
  private:
+  static constexpr size_t kFrameBytes = 640;  /* 20 ms at 16 kHz mono s16 */
+  static constexpr int kRingFrames = 8;       /* ~160 ms */
+
+  void sendOpenResponse(int status) {
+    aap_protobuf::service::media::source::message::MicrophoneResponse response;
+    response.set_status(status);
+    response.set_session_id(sessionId_);
+    auto self = shared_from_this();
+    auto promise = aasdk::channel::SendPromise::defer(strand_);
+    promise->then(
+        [self, status]() {
+          logf("microphone: response sent (status %d)", status);
+          if (self->open_) {
+            self->schedulePump();
+          }
+        },
+        [self](const aasdk::error::Error &e) {
+          logf("microphone: response failed: %s", e.what());
+          if (self->open_) {
+            self->open_ = false;
+            self->stopCapture();
+          }
+        });
+    service_->sendMicrophoneOpenResponse(response, std::move(promise));
+  }
+
+  void schedulePump() {
+    if (!open_) {
+      return;
+    }
+    timer_.expires_from_now(boost::posix_time::milliseconds(10));
+    auto self = shared_from_this();
+    timer_.async_wait(strand_.wrap([self](const boost::system::error_code &ec) {
+      if (ec || !self->open_) {
+        return;
+      }
+      self->pump();
+      if (self->open_) {
+        self->schedulePump();
+      }
+    }));
+  }
+
+  void pump() {
+    uint8_t frame[kFrameBytes];
+    while (open_ && unacked_ < maxUnacked_) {
+      if (!popFrame(frame)) {
+        break;
+      }
+      aasdk::common::Data data(frame, frame + kFrameBytes);
+      uint64_t timestamp =
+          std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      ++unacked_;
+      auto self = shared_from_this();
+      auto promise = aasdk::channel::SendPromise::defer(strand_);
+      promise->then([]() {},
+                    [self](const aasdk::error::Error &e) {
+                      logf("microphone: send failed: %s", e.what());
+                      if (self->unacked_ > 0) {
+                        --self->unacked_;
+                      }
+                    });
+      service_->sendMediaSourceWithTimestampIndication(
+          timestamp, std::move(data), std::move(promise));
+    }
+  }
+
+  bool popFrame(uint8_t *out) {
+    std::lock_guard<std::mutex> lock(ringMutex_);
+    if (ringCount_ == 0) {
+      return false;
+    }
+    memcpy(out, ring_[ringHead_], kFrameBytes);
+    ringHead_ = (ringHead_ + 1) % kRingFrames;
+    --ringCount_;
+    return true;
+  }
+
+  void pushFrame(const uint8_t *data) {
+    std::lock_guard<std::mutex> lock(ringMutex_);
+    if (ringCount_ == kRingFrames) {
+      ringHead_ = (ringHead_ + 1) % kRingFrames;
+      --ringCount_;
+    }
+    int tail = (ringHead_ + ringCount_) % kRingFrames;
+    memcpy(ring_[tail], data, kFrameBytes);
+    ++ringCount_;
+  }
+
+  bool parseDevice() {
+    card_ = 0;
+    dev_ = 0;
+    usePreferred_ = false;
+    const char *env = getenv("AA_MIC_DEVICE");
+    if (env == nullptr || *env == '\0') {
+      return true;
+    }
+    if (strcmp(env, "preferred") == 0) {
+      usePreferred_ = true;
+      return true;
+    }
+    int card = 0, dev = 0;
+    if (sscanf(env, "%d,%d", &card, &dev) == 2 && card >= 0 && dev >= 0) {
+      card_ = card;
+      dev_ = dev;
+      return true;
+    }
+    logf("microphone: bad AA_MIC_DEVICE='%s' (expected preferred or card,dev)",
+         env);
+    return false;
+  }
+
+  bool startCapture() {
+    stopCapture();
+    const char *filePath = getenv("AA_MIC_FILE");
+    useFile_ = false;
+    fileFd_ = -1;
+    if (filePath != nullptr && *filePath != '\0') {
+      fileFd_ = ::open(filePath, O_RDONLY);
+      if (fileFd_ < 0) {
+        logf("microphone: cannot open AA_MIC_FILE '%s': errno %d", filePath,
+             errno);
+        return false;
+      }
+      useFile_ = true;
+      loopFile_ = getenv("AA_MIC_FILE_LOOP") != nullptr;
+      logf("microphone: capture source file '%s'%s", filePath,
+           loopFile_ ? " (loop)" : "");
+    } else {
+      if (!parseDevice()) {
+        return false;
+      }
+      snd_pcm_t *pcm = nullptr;
+      int card = card_;
+      int dev = dev_;
+      errno = 0;
+      int r = usePreferred_
+                  ? snd_pcm_open_preferred(&pcm, &card, &dev,
+                                           SND_PCM_OPEN_CAPTURE)
+                  : snd_pcm_open(&pcm, card, dev, SND_PCM_OPEN_CAPTURE);
+      if (r < 0) {
+        logf("microphone: capture open card=%d dev=%d failed: %s (%d)",
+             card, dev, snd_strerror(r), r);
+        return false;
+      }
+      snd_pcm_plugin_set_disable(pcm, PLUGIN_DISABLE_MMAP);
+      snd_pcm_channel_info_t ci;
+      memset(&ci, 0, sizeof(ci));
+      ci.channel = SND_PCM_CHANNEL_CAPTURE;
+      r = snd_pcm_plugin_info(pcm, &ci);
+      if (r < 0) {
+        logf("microphone: plugin_info failed: %s (%d)", snd_strerror(r), r);
+        snd_pcm_close(pcm);
+        return false;
+      }
+      const int rate = 16000;
+      const int voices = 1;
+      const int frameBytes = voices * 2;
+      int frag = rate * frameBytes * 20 / 1000;
+      if (ci.min_fragment_size > 0 && frag < ci.min_fragment_size) {
+        frag = ci.min_fragment_size;
+      }
+      if (ci.max_fragment_size > 0 && frag > ci.max_fragment_size) {
+        frag = ci.max_fragment_size;
+      }
+      if (frag < frameBytes) {
+        frag = frameBytes;
+      }
+      frag -= frag % frameBytes;
+      if (frag < frameBytes) {
+        frag = frameBytes;
+      }
+      snd_pcm_channel_params_t params;
+      memset(&params, 0, sizeof(params));
+      params.channel = SND_PCM_CHANNEL_CAPTURE;
+      params.mode = SND_PCM_MODE_BLOCK;
+      params.start_mode = SND_PCM_START_FULL;
+      params.stop_mode = SND_PCM_STOP_STOP;
+      params.format.interleave = 1;
+      params.format.format = SND_PCM_SFMT_S16_LE;
+      params.format.rate = rate;
+      params.format.voices = voices;
+      params.buf.block.frag_size = frag;
+      params.buf.block.frags_min = 2;
+      params.buf.block.frags_max = 4;
+      snprintf(params.sw_mixer_subchn_name,
+               sizeof(params.sw_mixer_subchn_name), "aa-mic");
+      r = snd_pcm_plugin_params(pcm, &params);
+      if (r < 0) {
+        logf("microphone: params failed: %s (%d) why_failed=%u",
+             snd_strerror(r), r, (unsigned)params.why_failed);
+        snd_pcm_close(pcm);
+        return false;
+      }
+      snd_pcm_channel_setup_t setup;
+      memset(&setup, 0, sizeof(setup));
+      setup.channel = SND_PCM_CHANNEL_CAPTURE;
+      r = snd_pcm_plugin_setup(pcm, &setup);
+      if (r < 0) {
+        logf("microphone: setup failed: %s (%d)", snd_strerror(r), r);
+        snd_pcm_close(pcm);
+        return false;
+      }
+      r = snd_pcm_plugin_prepare(pcm, SND_PCM_CHANNEL_CAPTURE);
+      if (r < 0) {
+        logf("microphone: prepare failed: %s (%d)", snd_strerror(r), r);
+        snd_pcm_close(pcm);
+        return false;
+      }
+      int fd = snd_pcm_file_descriptor(pcm, SND_PCM_CHANNEL_CAPTURE);
+      if (fd < 0) {
+        logf("microphone: file_descriptor failed: %s (%d)", snd_strerror(fd),
+             fd);
+        snd_pcm_close(pcm);
+        return false;
+      }
+      pcm_ = pcm;
+      pcmFd_ = fd;
+      card_ = card;
+      dev_ = dev;
+      logf("microphone: opened capture card %d dev %d%s %d Hz %d ch frag %d",
+           card, dev, usePreferred_ ? " (preferred)" : "",
+           setup.format.rate > 0 ? setup.format.rate : rate,
+           setup.format.voices > 0 ? setup.format.voices : voices,
+           setup.buf.block.frag_size > 0 ? setup.buf.block.frag_size : frag);
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(ringMutex_);
+      ringHead_ = 0;
+      ringCount_ = 0;
+    }
+    captureStop_.store(false);
+    try {
+      captureThread_ = std::thread([this]() { captureLoop(); });
+    } catch (const std::exception &e) {
+      logf("microphone: capture thread failed: %s", e.what());
+      closeCaptureResources();
+      return false;
+    }
+    return true;
+  }
+
+  void stopCapture() {
+    captureStop_.store(true);
+    if (captureThread_.joinable() &&
+        captureThread_.get_id() != std::this_thread::get_id()) {
+      captureThread_.join();
+    }
+    closeCaptureResources();
+    {
+      std::lock_guard<std::mutex> lock(ringMutex_);
+      ringHead_ = 0;
+      ringCount_ = 0;
+    }
+  }
+
+  void closeCaptureResources() {
+    if (pcm_ != nullptr) {
+      snd_pcm_plugin_flush(pcm_, SND_PCM_CHANNEL_CAPTURE);
+      snd_pcm_close(pcm_);
+      pcm_ = nullptr;
+      pcmFd_ = -1;
+    }
+    if (fileFd_ >= 0) {
+      ::close(fileFd_);
+      fileFd_ = -1;
+    }
+  }
+
+  void captureLoop() {
+    if (useFile_) {
+      fileLoop();
+    } else {
+      alsaLoop();
+    }
+  }
+
+  void fileLoop() {
+    uint8_t frame[kFrameBytes];
+    auto next = std::chrono::steady_clock::now();
+    while (!captureStop_.load()) {
+      memset(frame, 0, sizeof(frame));
+      if (fileFd_ >= 0) {
+        ssize_t n = ::read(fileFd_, frame, kFrameBytes);
+        if (n == 0 && loopFile_) {
+          ::lseek(fileFd_, 0, SEEK_SET);
+          n = ::read(fileFd_, frame, kFrameBytes);
+        }
+        if (n < 0 && errno != EINTR) {
+          logf("microphone: file read failed: errno %d", errno);
+          break;
+        }
+      }
+      pushFrame(frame);
+      next += std::chrono::milliseconds(20);
+      auto now = std::chrono::steady_clock::now();
+      if (next < now) {
+        next = now;
+      }
+      while (!captureStop_.load()) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= next) {
+          break;
+        }
+        auto remaining = next - now;
+        if (remaining > std::chrono::milliseconds(5)) {
+          remaining = std::chrono::milliseconds(5);
+        }
+        std::this_thread::sleep_for(remaining);
+      }
+    }
+  }
+
+  void alsaLoop() {
+    uint8_t frame[kFrameBytes];
+    size_t have = 0;
+    while (!captureStop_.load()) {
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(pcmFd_, &rfds);
+      struct timeval tv;
+      tv.tv_sec = 0;
+      tv.tv_usec = 20000;
+      int sel = select(pcmFd_ + 1, &rfds, nullptr, nullptr, &tv);
+      if (sel < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        logf("microphone: capture select failed: errno %d", errno);
+        break;
+      }
+      if (sel == 0) {
+        continue;
+      }
+      ssize_t n = snd_pcm_plugin_read(pcm_, frame + have, kFrameBytes - have);
+      if (n > 0) {
+        have += (size_t)n;
+        while (have >= kFrameBytes) {
+          pushFrame(frame);
+          if (have > kFrameBytes) {
+            memmove(frame, frame + kFrameBytes, have - kFrameBytes);
+          }
+          have -= kFrameBytes;
+        }
+      } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+        snd_pcm_channel_status_t status;
+        memset(&status, 0, sizeof(status));
+        status.channel = SND_PCM_CHANNEL_CAPTURE;
+        snd_pcm_plugin_status(pcm_, &status);
+        logf("microphone: capture read failed: errno %d status %d overrun %d",
+             errno, status.status, status.overrun);
+        break;
+      }
+    }
+  }
+
   boost::asio::io_service::strand &strand_;
+  boost::asio::deadline_timer timer_;
   aasdk::channel::mediasource::IMediaSourceService::Pointer service_;
+
+  bool open_ = false;
+  int maxUnacked_ = 1;
+  int unacked_ = 0;
+  int32_t sessionId_ = 0;
+
+  int card_ = 0;
+  int dev_ = 0;
+  bool usePreferred_ = false;
+  bool useFile_ = false;
+  bool loopFile_ = false;
+  int fileFd_ = -1;
+  snd_pcm_t *pcm_ = nullptr;
+  int pcmFd_ = -1;
+  std::thread captureThread_;
+  std::atomic<bool> captureStop_{false};
+
+  std::mutex ringMutex_;
+  uint8_t ring_[kRingFrames][kFrameBytes];
+  int ringHead_ = 0;
+  int ringCount_ = 0;
 };
 
 /*
@@ -2638,8 +3089,8 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
         touchCommands_ = std::make_shared<TouchCommandFile>(
             inputStrand_, ioService_, inputSource_);
       }
-      microphoneSource_ =
-          std::make_shared<MicrophoneSource>(microphoneStrand_, messenger_);
+      microphoneSource_ = std::make_shared<MicrophoneSource>(
+          ioService_, microphoneStrand_, messenger_);
       mediaPlayback_ =
           std::make_shared<MediaPlayback>(playbackStrand_, messenger_);
     } catch (const std::exception &e) {
@@ -3216,6 +3667,9 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     }
     if (guidanceSink_) {
       guidanceSink_->stop();
+    }
+    if (microphoneSource_) {
+      microphoneSource_->stop();
     }
     if (transport_) {
       transport_->stop();

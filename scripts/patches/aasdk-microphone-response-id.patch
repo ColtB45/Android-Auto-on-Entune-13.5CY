@@ -1,0 +1,13 @@
+diff --git a/src/Channel/MediaSource/MediaSourceService.cpp b/src/Channel/MediaSource/MediaSourceService.cpp
+index ddface3..fbe6145 100644
+--- a/src/Channel/MediaSource/MediaSourceService.cpp
++++ b/src/Channel/MediaSource/MediaSourceService.cpp
+@@ -103,7 +103,7 @@ namespace aasdk::channel::mediasource {
+                                                       messenger::MessageType::SPECIFIC));
+ 
+     message->insertPayload(messenger::MessageId(
+-        aap_protobuf::service::media::sink::MediaMessageId::MEDIA_MESSAGE_MICROPHONE_REQUEST).getData());
++        aap_protobuf::service::media::sink::MediaMessageId::MEDIA_MESSAGE_MICROPHONE_RESPONSE).getData());
+     message->insertPayload(response);
+ 
+     this->send(std::move(message), std::move(promise));

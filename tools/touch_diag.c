@@ -126,7 +126,9 @@
 #define OFF_GETPNO  0x6a584u   /* _sys_GetPno st_value (file offset) */
 
 #define CMD_TOUCH   0x80000040u
+#define CMD_KEY     0x80000041u   /* "Key" group: the physical buttons */
 #define MSG_TOUCH   0x210
+#define MSG_KEY     0x211
 #define RCV_SIZE    0x410
 #define DEFAULT_PNO 0x7f02
 #define DRAIN_MAX   40
@@ -415,6 +417,101 @@ static void state_colour(int s, unsigned *r, unsigned *g, unsigned *b)
     }
 }
 
+/* ---- physical buttons ------------------------------------------------
+ *
+ * The nine buttons around the screen arrive on ACUA group 0x80000041
+ * ("Key"), command 0x211, as a 64-bit little-endian bitmask at payload
+ * offset 4.  A press sets one bit; the release is the same message with
+ * an all-zero mask.  The bits were mapped by pressing each control in
+ * turn against key_probe:
+ *
+ *    8 SEEK UP     9 PHONE      10 AUDIO     11 EJECT
+ *   22 VOL KNOB   23 TRACK DOWN 31 TUNE KNOB 35 HOME   36 APPS
+ *
+ * Key listeners cannot be unregistered: vehicle.exe's op-2 handler
+ * only removes group 0x80000040 entries and answers 0xfffffffc for
+ * anything else.  The entry therefore outlives this process, so
+ * registration is idempotent -- the live table is checked first and an
+ * existing (pno, group) entry is reused instead of appended.
+ *
+ * Knob *rotation* is not in the ACUA stream at all.  vehicle.exe only
+ * ever broadcasts groups 0x40/0x41/0x42, and rotation is routed
+ * point-to-point, so only presses are visible here.
+ */
+
+#define KEY_BITS 64
+
+static int  g_nkey;
+static int  g_key_bit = -1;
+static int  g_key_down;
+static char g_key_name[24] = "---";
+
+static const char *key_name(int bit)
+{
+    switch (bit) {
+    case 8:  return "SEEK UP";
+    case 9:  return "PHONE";
+    case 10: return "AUDIO";
+    case 11: return "EJECT";
+    case 22: return "VOL KNOB";
+    case 23: return "TRACK DOWN";
+    case 31: return "TUNE KNOB";
+    case 35: return "HOME";
+    case 36: return "APPS";
+    default: return 0;
+    }
+}
+
+/* Decode one 0x211.  Returns 1 if it was a usable key message. */
+static int handle_key(const unsigned char *buf, int quiet)
+{
+    unsigned short cmd = *(const unsigned short *)(buf + 0x08);
+    unsigned short len = *(const unsigned short *)(buf + 0x0a);
+    const unsigned char *p = buf + 0x10;
+    unsigned long long mask = 0;
+    const char *nm;
+    int bit, j;
+
+    if (cmd != MSG_KEY) return 0;
+    if (len < 12) {
+        g_nbad++;
+        printf("short 0x211 len 0x%04x\n", len);
+        return 0;
+    }
+
+    for (j = 0; j < 8; j++)
+        mask |= (unsigned long long)p[4 + j] << (8 * j);
+
+    g_nkey++;
+
+    if (!mask) {
+        g_key_down = 0;
+        if (!quiet)
+            printf("[%5ld ms] KEY  release\n", ms() - g_t0);
+        return 1;
+    }
+
+    for (bit = 0; bit < KEY_BITS; bit++)
+        if (mask & (1ULL << bit)) break;
+
+    if (bit < KEY_BITS) {
+        nm = key_name(bit);
+        if (nm) {
+            strncpy(g_key_name, nm, sizeof(g_key_name) - 1);
+            g_key_name[sizeof(g_key_name) - 1] = 0;
+        } else {
+            sprintf(g_key_name, "BIT %d", bit);
+        }
+        g_key_bit = bit;
+        g_key_down = 1;
+    }
+
+    if (!quiet)
+        printf("[%5ld ms] KEY  %-10s bit %2d mask %016llx\n",
+               ms() - g_t0, g_key_name, bit, mask);
+    return 1;
+}
+
 /* ---- render --------------------------------------------------------- */
 
 #define PANEL_W 384
@@ -432,11 +529,12 @@ static void state_colour(int s, unsigned *r, unsigned *g, unsigned *b)
 #define PL_PAY1_Y  114
 #define PL_PAY2_Y  126
 #define PL_MM_Y    142
+#define PL_KEY_Y   152
 #define PL_SMALL_H 7
 
 /* Text for one frame, formatted once and then drawn. */
 typedef struct {
-    char xy[40], st[16], msg[48], pay1[64], pay2[64], mm[48];
+    char xy[40], st[16], msg[48], pay1[64], pay2[64], mm[48], key[40];
     char lab[24], bar[96];
     int  lab_x, lab_y;
 } frame_txt;
@@ -482,6 +580,12 @@ static void render_prepare(unsigned short pno)
                 g_minx, g_miny, g_maxx, g_maxy);
     else
         ft.mm[0] = 0;
+
+    if (g_key_bit >= 0)
+        sprintf(ft.key, "KEY %s%s  %d", g_key_name,
+                g_key_down ? " DOWN" : "", g_nkey);
+    else
+        sprintf(ft.key, "KEY ---  %d", g_nkey);
 
     sprintf(ft.bar, "PNO %04X  %d MSG/S  RC %d  UP %ldS",
             pno, g_rate, g_lastrc, up / 1000);
@@ -647,6 +751,11 @@ static void render_rest(unsigned short pno)
     if (ft.mm[0])
         text(PANEL_X + 10, PANEL_Y + PL_MM_Y, 1, ft.mm, 140, 150, 168);
 
+    /* last physical button; amber while it is held down */
+    text(PANEL_X + 10, PANEL_Y + PL_KEY_Y, 1, ft.key,
+         g_key_down ? 255 : 140, g_key_down ? 200 : 150,
+         g_key_down ? 90 : 168);
+
     /* ---- bottom bar ---- */
     rect(0, SCR_H - 26, SCR_W, 26, 20, 23, 30);
     rect(0, SCR_H - 26, 1, 26, 70, 82, 104);
@@ -654,7 +763,7 @@ static void render_rest(unsigned short pno)
 
     /* exit gesture: progress once started, hint otherwise */
     if (gx_n > 0) {
-        char gb[16];
+        char gb[24];
         sprintf(gb, "EXIT %d/6", gx_n);
         text(330, SCR_H - 20, 1, gb, 255, 210, 120);
     } else {
@@ -782,6 +891,19 @@ static int find_vehicle_pid(void)
         }
     }
     return pid;
+}
+
+/* Is (pno, group 0x41) already in the live listener table?  Key
+ * entries cannot be removed, so a previous run leaves one behind and
+ * registering again would only append a duplicate. */
+static int key_entry_present(int pid, unsigned short pno)
+{
+    reg_ent e[REG_MAX];
+    int n = read_regs(pid, e, REG_MAX), i;
+
+    for (i = 0; i < n; i++)
+        if (e[i].group == CMD_KEY && e[i].pno == pno) return 1;
+    return 0;
 }
 
 static int snap_write(int pid, const reg_ent *e, int n)
@@ -1028,6 +1150,16 @@ static int handle_msg(const unsigned char *buf, int quiet)
     return 1;
 }
 
+/* Route one received message to the right decoder.  Returns 1 if it
+ * changed something worth repainting. */
+static int dispatch_msg(const unsigned char *buf, int quiet)
+{
+    unsigned short cmd = *(const unsigned short *)(buf + 0x08);
+
+    if (cmd == MSG_KEY) return handle_key(buf, quiet);
+    return handle_msg(buf, quiet);
+}
+
 /* ---- main ----------------------------------------------------------- */
 
 static void usage(const char *prog)
@@ -1053,12 +1185,22 @@ static void usage(const char *prog)
 "  -T, --regtest      do not run: snapshot, unregister, restore, then\n"
 "                     diff the table.  Proves the restore path.\n"
 "      --only <pno>   with --regtest, restrict unregister to one node.\n"
-"  -v, --verbose      print every PRESS/MOVE/RELEASE line (default off).\n"
+"  -v, --verbose      print every PRESS/MOVE/RELEASE and KEY line\n"
+"                     (default off).\n"
+"  -k, --no-keys      do not listen for the physical buttons.\n"
 "  -q, --quiet        force the per-message line off.\n"
 "  -n, --no-screen    headless: no window, no buffers, no rendering.\n"
 "  -b, --block        blocking receive + 250 ms tick instead of polling.\n"
 "      --poll <us>    poll interval in microseconds (default 5000).\n"
 "  -h, --help         this screen.\n"
+"\n"
+"physical buttons\n"
+"  The nine buttons around the screen are listened for on ACUA group\n"
+"  0x80000041 (cmd 0x211) and shown on the panel as KEY <NAME>.\n"
+"  SEEK UP, PHONE, AUDIO, EJECT, VOL KNOB, TRACK DOWN, TUNE KNOB,\n"
+"  HOME, APPS.  Knob rotation is not broadcast on ACUA and is not\n"
+"  visible.  Key listeners cannot be unregistered, so the entry is\n"
+"  left in place and reused on the next run.\n"
 "\n"
 "exit gesture\n"
 "  Tap the far left edge, then the far right, alternating, six times\n"
@@ -1100,6 +1242,7 @@ int main(int argc, char **argv)
 
     int takeover = 1, restore_only = 0, quiet = 1, regtest = 0;
     int no_screen = 0, block = 0, poll_us = POLL_US;
+    int no_keys = 0, keys_on = 0;
     unsigned only_pno = 0;
     int ai[3], nai = 0;
     int vpid = 0;
@@ -1128,6 +1271,8 @@ int main(int argc, char **argv)
                 quiet = 1;
             else if (!strcmp(argv[i], "-T") || !strcmp(argv[i], "--regtest"))
                 regtest = 1;
+            else if (!strcmp(argv[i], "-k") || !strcmp(argv[i], "--no-keys"))
+                no_keys = 1;
             else if (!strcmp(argv[i], "-n") || !strcmp(argv[i], "--no-screen"))
                 no_screen = 1;
             else if (!strcmp(argv[i], "-b") || !strcmp(argv[i], "--block"))
@@ -1154,10 +1299,10 @@ int main(int argc, char **argv)
     want = nai > 1 ? (unsigned short)strtoul(argv[ai[1]], 0, 0) : DEFAULT_PNO;
     zorder = nai > 2 ? atoi(argv[ai[2]]) : 2000000;
 
-    printf("Touch Diag: %d s, pno 0x%04x, zorder %d%s%s%s%s\n",
+    printf("Touch Diag: %d s, pno 0x%04x, zorder %d%s%s%s%s%s\n",
            secs, want, zorder, takeover ? ", takeover" : ", no-takeover",
            restore_only ? ", restore" : "", no_screen ? ", headless" : "",
-           block ? ", block" : "");
+           block ? ", block" : "", no_keys ? ", no-keys" : ", keys");
 
     memset(&st, 0, sizeof(st));
     st.sa_handler = on_stop;
@@ -1427,6 +1572,42 @@ int main(int argc, char **argv)
     }
     registered = 1;
 
+    /* ---- key group: the physical buttons ----------------------------
+     *
+     * Appended, never unregistered: op 2 only removes group 0x40, so a
+     * key entry lives until vehicle.exe restarts.  Check the live table
+     * first and reuse an existing entry rather than adding a duplicate.
+     * A failure here is not fatal -- touch keeps working without it. */
+    if (no_keys) {
+        printf("keys: disabled by --no-keys\n");
+    } else if (!delivery) {
+        printf("keys: DeliveryEntry unavailable; buttons disabled\n");
+    } else {
+        if (vpid <= 0) vpid = find_vehicle_pid();
+        if (vpid <= 0) {
+            printf("keys: cannot locate vehicle.exe; buttons disabled\n");
+        } else if (key_entry_present(vpid, want)) {
+            printf("keys: 0x%04x already on group 0x%08x; reusing\n",
+                   want, CMD_KEY);
+            keys_on = 1;
+        } else if (sigsetjmp(jb, 1)) {
+            printf("keys: fault during registration; buttons disabled\n");
+        } else {
+            r = delivery(want, CMD_KEY, 1, 1, 0, 0, 0);
+            printf("keys: register 0x%04x -> %d\n", want, r);
+            if (r == 0) {
+                keys_on = 1;
+            } else if ((unsigned)r == 0xfffffffc) {
+                printf("keys: -4 = bad arguments; buttons disabled\n");
+            } else if (r == -5) {
+                printf("keys: -5 = listener table full; buttons disabled\n");
+            } else {
+                printf("keys: unexpected reply 0x%08x; buttons disabled\n",
+                       (unsigned)r);
+            }
+        }
+    }
+
     /* ---- screen window ---- */
     if (no_screen) {
         printf("headless: no screen window, no buffers\n");
@@ -1481,6 +1662,20 @@ int main(int argc, char **argv)
 
     printf("registered; overlay for %d s\n", secs);
 
+    /* ---- drain whatever is already queued --------------------------
+     * The ACUA receive queue outlives the process, so an earlier run
+     * (or key_probe) can leave messages behind.  Discard them before
+     * the timed window so they are not mistaken for live input. */
+    {
+        int drained = 0;
+        for (k = 0; k < 256; k++) {
+            if (sigsetjmp(jb, 1)) break;
+            if (rcv(pno, RCV_SIZE, buf, 1) != 1) break;
+            drained++;
+        }
+        if (drained) printf("drained %d stale message(s)\n", drained);
+    }
+
     g_t0 = ms();
     g_rate_t = g_t0;
     last_render = 0;
@@ -1511,7 +1706,7 @@ int main(int argc, char **argv)
             r = rcv(pno, RCV_SIZE, buf, 0);
             g_lastrc = r;
             if (r == 1) {
-                if (handle_msg(buf, quiet)) dirty = 1;
+                if (dispatch_msg(buf, quiet)) dirty = 1;
             } else {
                 /* interrupted by the tick, or a spurious empty */
                 usleep(1000);
@@ -1522,7 +1717,7 @@ int main(int argc, char **argv)
                 r = rcv(pno, RCV_SIZE, buf, 1);
                 g_lastrc = r;
                 if (r != 1) break;
-                if (handle_msg(buf, quiet)) dirty = 1;
+                if (dispatch_msg(buf, quiet)) dirty = 1;
             }
         }
         if (fault_flag) { printf("fault in receive loop\n"); break; }
@@ -1577,10 +1772,18 @@ cleanup:
         }
     }
 
+    /* The key entry is deliberately left behind: vehicle.exe's op-2
+     * handler only removes group 0x40 and answers 0xfffffffc for
+     * anything else.  The next run reuses it via key_entry_present(). */
+    if (keys_on)
+        printf("keys: 0x%04x left on group 0x%08x (cannot unregister)\n",
+               want, CMD_KEY);
+
     if (have_snap && delivery && vpid > 0)
         restore_entries(delivery, delivery_local, vpid, snap, nsnap, 1);
 
-    printf("total 0x210=%d unexpected=%d\n", g_nmsg, g_nbad);
+    printf("total 0x210=%d keys=%d unexpected=%d\n",
+           g_nmsg, g_nkey, g_nbad);
 
     if (fault_flag) {
         printf("faulted; skipping screen teardown\n");

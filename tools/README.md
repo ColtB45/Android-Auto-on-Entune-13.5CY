@@ -77,7 +77,8 @@ broadcast.
 | `acua_gotfix.c/.h` | Repairs `libacua.so`'s PLT after `dlopen()`.  The QNX 6.5 loader leaves every `R_ARM_JUMP_SLOT` pointing at the resolver trampoline, so the first PLT call jumps to 0.  Each slot is resolved with `dlsym()` and written straight into the GOT. |
 | `acua_gotfix_table.c` | Generated slot table (1485 entries).  Regenerate with `scripts/gen-acua-gotfix.py <libacua.so>`. |
 | `acua_touchlisten.c` | Text listener.  Prints every `0x210` with its 16-byte payload and decoded coordinates. |
-| `touch_diag.c` | Fullscreen on-screen diagnostic.  Draws a crosshair, a fading trail and a translucent status panel over the whole 800x480 panel, and can take the panel away from the stock UI. |
+| `touch_diag.c` | Fullscreen on-screen diagnostic.  Draws a crosshair, a fading trail and a translucent status panel over the whole 800x480 panel, decodes the nine physical buttons, and can take the panel away from the stock UI. |
+| `key_probe.c` | Discovery probe for the physical buttons.  Registers group `0x80000041` (and optionally `0x80000042`), prints every message with its decoded bit indices, and can `--dump` or `--purge` `vehicle.exe`'s listener table. |
 | `memread.c` | Read-only `/proc/<pid>/as` reader with hex-pattern scan, for inspecting a live process without ptrace. |
 | `shm_dump.c` | Decodes `/tmp/SHM/TTBL` (ACUA pno to pid map). |
 
@@ -115,6 +116,46 @@ pay[10..11] = Y           little endian, already scaled to 0..479
 pay[14..15] = 0x01df      constant
 ```
 
+### Physical buttons (ACUA `0x211`)
+
+The nine buttons around the screen are a second broadcast, on group
+`0x80000041` ("Key"), command `0x211`.  The payload is a 64-bit
+little-endian bitmask at offset 4; a press sets one bit and the release is
+the same message with an all-zero mask.
+
+```
+pay[0..3]  = 0x0000000C          record length
+pay[4..11] = key bitmask, LE64   bit n = 1 << n
+```
+
+| Bit | Control |
+| ---: | :--- |
+| 8 | SEEK ▲ |
+| 9 | PHONE |
+| 10 | AUDIO |
+| 11 | EJECT |
+| 22 | POWER/VOL knob press |
+| 23 | TRACK ▼ |
+| 31 | TUNE knob press |
+| 35 | HOME |
+| 36 | APPS |
+
+`touch_diag` registers this group alongside touch and shows the last
+button on the panel as `KEY <NAME>`, amber while held.  `-v` prints each
+press and release; `-k` disables the button listener.
+
+Two things differ from touch:
+
+* **Key listeners cannot be unregistered.**  `vehicle.exe`'s op-2 handler
+  only removes group-`0x80000040` entries and answers `0xfffffffc` for
+  anything else, so the entry survives the process.  Registration is
+  therefore idempotent: the live table is read first and an existing
+  `(pno, 0x80000041)` entry is reused instead of appended.
+* **Knob rotation is not in the stream.**  `vehicle.exe` broadcasts only
+  groups `0x40`, `0x41` and `0x42`, and no other process publishes a
+  `0x8000xxxx` group, so rotation is routed point-to-point and a group
+  listener never sees it.  Only presses are visible.
+
 ### Build
 
 ```bash
@@ -139,9 +180,11 @@ a 32-bit word store on this hardware.
 ./acua_touchlisten 60 0x7f02      # text only
 ```
 
-Both unregister cleanly on timeout, `SIGINT` or `SIGTERM`.  A `-5` from
-`Sw_Manager_registerListener_Touch()` means `vehicle.exe`'s 30-entry table
-is full; the tools report it and stop rather than looping.
+Both unregister their touch listener cleanly on timeout, `SIGINT` or
+`SIGTERM`.  A `-5` from `Sw_Manager_registerListener_Touch()` means
+`vehicle.exe`'s 30-entry table is full; the tools report it and stop rather
+than looping.  The key listener is deliberately left in place, because it
+cannot be removed; the next run reuses it.
 
 `touch_diag` also takes options:
 
@@ -152,8 +195,9 @@ is full; the tools report it and stop rather than looping.
 | `-r`, `--restore` | Do not run: put back any touch listener missing from the live table, using the snapshot.  Idempotent, so it is safe after a crash or `SIGKILL`. |
 | `-T`, `--regtest` | Snapshot, unregister, restore, then diff the table against the snapshot.  Proves the restore path without running the overlay. |
 | `--only <pno>` | With `--regtest`, restrict the unregister step to one node. |
-| `-v`, `--verbose` | Print every PRESS/MOVE/RELEASE line.  Off by default. |
+| `-v`, `--verbose` | Print every PRESS/MOVE/RELEASE and KEY line.  Off by default. |
 | `-q`, `--quiet` | Force the per-message line off. |
+| `-k`, `--no-keys` | Do not listen for the physical buttons. |
 | `-n`, `--no-screen` | Headless: no window, no buffers, no rendering. |
 | `-b`, `--block` | Blocking receive plus a 250 ms tick instead of polling.  Lowest idle CPU. |
 | `--poll <us>` | Poll interval in microseconds, default 5000. |

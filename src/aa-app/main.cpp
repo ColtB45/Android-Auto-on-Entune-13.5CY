@@ -296,6 +296,21 @@ class VideoSink
     sendProjectedFocus();
   }
 
+  /* Head-unit-initiated exit to the stock UI (physical HOME press while
+   * projecting).  Hide immediately and stop accepting video, then send an
+   * unsolicited native-focus indication so the phone follows.  The USB and
+   * control session stay alive for a later projected-focus request. */
+  void requestNativeFocus() {
+    if (stopped_) {
+      return;
+    }
+    logf("video: requesting native focus from phone");
+    focusProjected_ = false;
+    hideVideo("head-unit native focus");
+    notifyProjection(false, "head-unit native focus");
+    sendNativeFocus();
+  }
+
   /*
    * The decoder and the Screen window are created on the first frame so
    * that a failed display init never blocks the protocol handshake, and
@@ -382,6 +397,20 @@ class VideoSink
 
     auto promise = aasdk::channel::SendPromise::defer(strand_);
     promise->then([]() { logf("video: focus notification sent (projected)"); },
+                  [](const aasdk::error::Error &e) {
+                    logf("video: focus notification failed: %s", e.what());
+                  });
+    service_->sendVideoFocusIndication(focus, std::move(promise));
+  }
+
+  void sendNativeFocus() {
+    aap_protobuf::service::media::video::message::VideoFocusNotification focus;
+    focus.set_focus(
+        aap_protobuf::service::media::video::message::VIDEO_FOCUS_NATIVE);
+    focus.set_unsolicited(true);
+
+    auto promise = aasdk::channel::SendPromise::defer(strand_);
+    promise->then([]() { logf("video: focus notification sent (native)"); },
                   [](const aasdk::error::Error &e) {
                     logf("video: focus notification failed: %s", e.what());
                   });
@@ -895,6 +924,7 @@ class TouchCommandFile : public std::enable_shared_from_this<TouchCommandFile> {
 namespace {
 
 constexpr unsigned kAcuaCmdTouch = 0x80000040u;
+constexpr unsigned kAcuaCmdKey = 0x80000041u;
 constexpr unsigned short kAcuaMsgTouch = 0x210;
 constexpr unsigned short kAcuaRcvSize = 0x410;
 constexpr unsigned short kAcuaPno = 0x7f03;
@@ -923,11 +953,21 @@ volatile sig_atomic_t g_acuaGuard = 0;
 volatile sig_atomic_t g_acuaGuardThread = 0;
 volatile sig_atomic_t g_acuaFaulted = 0;
 
+/* Separate fault guard for the persistent physical-key listener thread. */
+sigjmp_buf g_keyAcuaJmp;
+volatile sig_atomic_t g_keyAcuaGuard = 0;
+volatile sig_atomic_t g_keyAcuaGuardThread = 0;
+
 void acuaWakeHandler(int) {}
 
 void acuaFaultHandler(int sig, siginfo_t *, void *) {
-  if (!g_acuaGuard ||
-      (int)pthread_self() != (int)g_acuaGuardThread) {
+  const int self = (int)pthread_self();
+
+  if (g_keyAcuaGuard && self == (int)g_keyAcuaGuardThread) {
+    g_keyAcuaGuard = 0;
+    siglongjmp(g_keyAcuaJmp, 1);
+  }
+  if (!g_acuaGuard || self != (int)g_acuaGuardThread) {
     struct sigaction dfl;
     memset(&dfl, 0, sizeof(dfl));
     dfl.sa_handler = SIG_DFL;
@@ -938,6 +978,133 @@ void acuaFaultHandler(int sig, siginfo_t *, void *) {
   }
   g_acuaFaulted = 1;
   siglongjmp(g_acuaJmp, 1);
+}
+
+/* vehicle.exe listener-table helpers shared by the touch and key threads.
+ * The table lives in vehicle.exe's address space; /proc/<pid>/as gives us
+ * read-only access without touching its ACUA transport. */
+int acuaAsOpen(int pid) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/as", pid);
+  return open(path, O_RDONLY);
+}
+
+bool acuaAsRead(int fd, unsigned addr, void *buf, int len) {
+  unsigned char *p = static_cast<unsigned char *>(buf);
+  int got = 0;
+  if (lseek(fd, (off_t)addr, SEEK_SET) == (off_t)-1) {
+    return false;
+  }
+  while (got < len) {
+    int n = (int)read(fd, p + got, (size_t)(len - got));
+    if (n <= 0) {
+      return false;
+    }
+    got += n;
+  }
+  return true;
+}
+
+int acuaReadRegs(int pid, AcuaRegEntry *out, int max) {
+  unsigned char b[kAcuaRegMax * kAcuaRegStride];
+  unsigned char c[4];
+  unsigned cnt;
+  int fd, i, n;
+
+  fd = acuaAsOpen(pid);
+  if (fd < 0) {
+    return -1;
+  }
+  if (!acuaAsRead(fd, kAcuaRegCount, c, 4)) {
+    close(fd);
+    return -1;
+  }
+  memcpy(&cnt, c, 4);
+  if (cnt > (unsigned)kAcuaRegMax) {
+    cnt = (unsigned)kAcuaRegMax;
+  }
+  if (cnt > (unsigned)max) {
+    cnt = (unsigned)max;
+  }
+  n = (int)cnt * kAcuaRegStride;
+  if (n && !acuaAsRead(fd, kAcuaRegBase, b, n)) {
+    close(fd);
+    return -1;
+  }
+  close(fd);
+
+  for (i = 0; i < (int)cnt; ++i) {
+    const unsigned char *p = b + i * kAcuaRegStride;
+    memcpy(&out[i].group, p, 4);
+    memcpy(&out[i].pno, p + 4, 2);
+    out[i].flag = p[6];
+    out[i].op = p[7];
+    memcpy(&out[i].interval, p + 8, 2);
+    memcpy(&out[i].hres, p + 10, 2);
+    memcpy(&out[i].vres, p + 12, 2);
+    out[i].dispatch = p[0x10];
+    out[i].removed = 0;
+  }
+  return (int)cnt;
+}
+
+bool acuaPidLooksLikeVehicle(int pid) {
+  AcuaRegEntry e[kAcuaRegMax];
+  int n = acuaReadRegs(pid, e, kAcuaRegMax);
+  if (n <= 0) {
+    return false;
+  }
+  if (e[0].group != kAcuaCmdTouch && e[0].group != kAcuaCmdKey &&
+      e[0].group != 0x80000042u) {
+    return false;
+  }
+  return e[0].pno != 0;
+}
+
+int acuaFindVehiclePid() {
+  FILE *f = popen("pidin ar 2>/dev/null", "r");
+  int pid = 0;
+  if (f) {
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+      if (strstr(line, "vehicle.exe")) {
+        pid = atoi(line);
+        break;
+      }
+    }
+    pclose(f);
+  }
+  if (pid > 0) {
+    return pid;
+  }
+
+  DIR *d = opendir("/proc");
+  if (d) {
+    struct dirent *de;
+    while ((de = readdir(d)) != nullptr) {
+      int p = atoi(de->d_name);
+      if (p <= 0) {
+        continue;
+      }
+      if (acuaPidLooksLikeVehicle(p)) {
+        pid = p;
+        break;
+      }
+    }
+    closedir(d);
+  }
+  return pid;
+}
+
+bool acuaKeyEntryPresent(int pid, unsigned short pno) {
+  AcuaRegEntry e[kAcuaRegMax];
+  int n = acuaReadRegs(pid, e, kAcuaRegMax);
+  for (int i = 0; i < n; ++i) {
+    if (e[i].group == kAcuaCmdKey && e[i].pno == pno) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -1330,13 +1497,13 @@ class AcuaTouchSource
       return;
     }
 
-    int pid = findVehiclePid();
+    int pid = acuaFindVehiclePid();
     if (pid <= 0) {
       logf("touch: vehicle.exe not found; passive listen only");
       return;
     }
 
-    int n = readRegs(pid, snap_, kAcuaRegMax);
+    int n = acuaReadRegs(pid, snap_, kAcuaRegMax);
     if (n <= 0) {
       logf("touch: cannot read listener table of pid %d", pid);
       return;
@@ -1387,7 +1554,7 @@ class AcuaTouchSource
     }
 
     AcuaRegEntry cur[kAcuaRegMax];
-    int nc = readRegs(pid, cur, kAcuaRegMax);
+    int nc = acuaReadRegs(pid, cur, kAcuaRegMax);
     if (nc >= 0) {
       int left = 0;
       for (int i = 0; i < nc; ++i) {
@@ -1492,119 +1659,6 @@ class AcuaTouchSource
     });
   }
 
-  static int asOpen(int pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/as", pid);
-    return open(path, O_RDONLY);
-  }
-
-  static bool asRead(int fd, unsigned addr, void *buf, int len) {
-    unsigned char *p = static_cast<unsigned char *>(buf);
-    int got = 0;
-    if (lseek(fd, (off_t)addr, SEEK_SET) == (off_t)-1) {
-      return false;
-    }
-    while (got < len) {
-      int n = (int)read(fd, p + got, (size_t)(len - got));
-      if (n <= 0) {
-        return false;
-      }
-      got += n;
-    }
-    return true;
-  }
-
-  static int readRegs(int pid, AcuaRegEntry *out, int max) {
-    unsigned char b[kAcuaRegMax * kAcuaRegStride];
-    unsigned char c[4];
-    unsigned cnt;
-    int fd, i, n;
-
-    fd = asOpen(pid);
-    if (fd < 0) {
-      return -1;
-    }
-    if (!asRead(fd, kAcuaRegCount, c, 4)) {
-      close(fd);
-      return -1;
-    }
-    memcpy(&cnt, c, 4);
-    if (cnt > (unsigned)kAcuaRegMax) {
-      cnt = (unsigned)kAcuaRegMax;
-    }
-    if (cnt > (unsigned)max) {
-      cnt = (unsigned)max;
-    }
-    n = (int)cnt * kAcuaRegStride;
-    if (n && !asRead(fd, kAcuaRegBase, b, n)) {
-      close(fd);
-      return -1;
-    }
-    close(fd);
-
-    for (i = 0; i < (int)cnt; ++i) {
-      const unsigned char *p = b + i * kAcuaRegStride;
-      memcpy(&out[i].group, p, 4);
-      memcpy(&out[i].pno, p + 4, 2);
-      out[i].flag = p[6];
-      out[i].op = p[7];
-      memcpy(&out[i].interval, p + 8, 2);
-      memcpy(&out[i].hres, p + 10, 2);
-      memcpy(&out[i].vres, p + 12, 2);
-      out[i].dispatch = p[0x10];
-      out[i].removed = 0;
-    }
-    return (int)cnt;
-  }
-
-  static bool pidLooksLikeVehicle(int pid) {
-    AcuaRegEntry e[kAcuaRegMax];
-    int n = readRegs(pid, e, kAcuaRegMax);
-    if (n <= 0) {
-      return false;
-    }
-    if (e[0].group != kAcuaCmdTouch && e[0].group != 0x80000041u &&
-        e[0].group != 0x80000042u) {
-      return false;
-    }
-    return e[0].pno != 0;
-  }
-
-  static int findVehiclePid() {
-    FILE *f = popen("pidin ar 2>/dev/null", "r");
-    int pid = 0;
-    if (f) {
-      char line[256];
-      while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, "vehicle.exe")) {
-          pid = atoi(line);
-          break;
-        }
-      }
-      pclose(f);
-    }
-    if (pid > 0) {
-      return pid;
-    }
-
-    DIR *d = opendir("/proc");
-    if (d) {
-      struct dirent *de;
-      while ((de = readdir(d)) != nullptr) {
-        int p = atoi(de->d_name);
-        if (p <= 0) {
-          continue;
-        }
-        if (pidLooksLikeVehicle(p)) {
-          pid = p;
-          break;
-        }
-      }
-      closedir(d);
-    }
-    return pid;
-  }
-
   static int snapWrite(int pid, const AcuaRegEntry *e, int n) {
     FILE *f = fopen(kAcuaSnapPath, "w");
     if (!f) {
@@ -1623,7 +1677,7 @@ class AcuaTouchSource
 
   void restoreEntries() {
     AcuaRegEntry cur[kAcuaRegMax];
-    int nc = readRegs(vehiclePid_, cur, kAcuaRegMax);
+    int nc = acuaReadRegs(vehiclePid_, cur, kAcuaRegMax);
     if (nc < 0) {
       logf("touch: restore cannot read listener table");
       return;
@@ -1712,6 +1766,298 @@ class AcuaTouchSource
   int lastX_ = -1;
   int lastY_ = -1;
   int badMessages_ = 0;
+};
+
+/*
+ * Physical faceplate key listener (ACUA group 0x80000041, cmd 0x0211).
+ *
+ * Key listening is additive: the stock UI keeps receiving the same button
+ * events, so HOME both navigates the stock UI and lets aa-app switch its
+ * own projection/window state.  Key entries cannot be unregistered, so
+ * registration is idempotent and a previous run's entry is reused.
+ *
+ * Uses its own ACUA pno (0x7f02, the established safe key node) and its own
+ * persistent thread because libacua binds pno/thread state per pthread.
+ */
+class AcuaKeySource {
+ public:
+  typedef int (*fn_setup)(void);
+  typedef unsigned short (*fn_getpno)(void);
+  typedef int (*fn_setinfo)(unsigned short, unsigned, unsigned, unsigned);
+  typedef int (*fn_delivery)(unsigned short, unsigned, unsigned char,
+                             unsigned char, unsigned short, unsigned short,
+                             unsigned short);
+  typedef int (*fn_rcv)(unsigned short, unsigned short, void *, int);
+  typedef int (*fn_regnode)(unsigned, int, int);
+
+  explicit AcuaKeySource(std::function<void()> onHomePress)
+      : onHomePress_(std::move(onHomePress)) {}
+
+  ~AcuaKeySource() { stop(); }
+
+  bool start() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (started_) {
+        return true;
+      }
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = acuaFaultHandler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+
+    struct sigaction wake;
+    memset(&wake, 0, sizeof(wake));
+    wake.sa_handler = acuaWakeHandler;
+    wake.sa_flags = 0;  /* no SA_RESTART: must interrupt _sys_RcvMsg */
+    sigemptyset(&wake.sa_mask);
+    sigaction(SIGUSR1, &wake, nullptr);
+
+    quit_.store(false);
+    done_.store(false);
+    int rc = pthread_create(&thread_, nullptr, &AcuaKeySource::threadMain,
+                            this);
+    if (rc != 0) {
+      logf("keys: pthread_create failed: %d", rc);
+      thread_ = 0;
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      started_ = true;
+    }
+    return true;
+  }
+
+  void stop() {
+    if (!started_) {
+      return;
+    }
+    quit_.store(true);
+    for (int i = 0; i < 1000 && !done_.load(); ++i) {
+      pthread_kill(thread_, SIGUSR1);
+      usleep(5000);
+    }
+    pthread_join(thread_, nullptr);
+    thread_ = 0;
+    started_ = false;
+    logf("keys: ACUA key listener stopped");
+  }
+
+ private:
+  static constexpr unsigned short kPno = 0x7f02;
+  static constexpr unsigned short kMsgKey = 0x211;
+  static constexpr unsigned short kRcvSize = 0x410;
+  static constexpr int kHomeBit = 35;
+
+  static void *threadMain(void *arg) {
+    AcuaKeySource *self = static_cast<AcuaKeySource *>(arg);
+    self->threadLoop();
+    self->done_.store(true);
+    return nullptr;
+  }
+
+  template <typename Fn>
+  bool guarded(const char *what, Fn fn) {
+    g_keyAcuaGuardThread = (sig_atomic_t)pthread_self();
+    g_keyAcuaGuard = 1;
+    if (sigsetjmp(g_keyAcuaJmp, 1) != 0) {
+      g_keyAcuaGuard = 0;
+      logf("keys: fault in libacua during %s", what);
+      return false;
+    }
+    fn();
+    g_keyAcuaGuard = 0;
+    return true;
+  }
+
+  void threadLoop() {
+    logf("keys: starting ACUA key listener service on pno 0x%04x", kPno);
+    if (!guarded("bootstrap", [this]() { bootstrap(); }) || !ready_) {
+      logf("keys: ACUA key service unavailable; HOME key disabled");
+      return;
+    }
+    if (quit_.load()) {
+      return;
+    }
+    if (!registerKey()) {
+      logf("keys: HOME key disabled");
+      return;
+    }
+
+    unsigned char buf[kRcvSize];
+    for (int k = 0; k < 256 && !quit_.load(); ++k) {
+      int r = -1;
+      if (!guarded("drain", [&]() {
+            r = rcv_(pno_, kRcvSize, buf, 1);
+          })) {
+        return;
+      }
+      if (r != 1) {
+        break;
+      }
+    }
+
+    while (!quit_.load()) {
+      int r = 0;
+      if (!guarded("receive", [&]() {
+            r = rcv_(pno_, kRcvSize, buf, 0);
+          })) {
+        break;
+      }
+      if (r == 1) {
+        decode(buf);
+      } else if (r != 4) {
+        usleep(1000);
+      }
+    }
+    logf("keys: listener stopped");
+  }
+
+  void bootstrap() {
+    std::lock_guard<std::mutex> libLock(g_acuaBootstrapMutex);
+    if (!dlopen("/fs/sd0/libcpp.so.4", RTLD_NOW | RTLD_GLOBAL)) {
+      logf("keys: libcpp preload failed: %s", dlerror());
+    }
+    H_ = dlopen("/fs/sd0/libacua.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!H_) {
+      logf("keys: dlopen libacua failed: %s", dlerror());
+      return;
+    }
+
+    base_ = (unsigned)dlsym(H_, "_sys_GetPno") - kAcuaOffGetPno;
+    if (acua_gotfix_apply(H_, base_) < 0) {
+      logf("keys: GOT repair failed (base 0x%08x)", base_);
+      return;
+    }
+
+    setup_ = reinterpret_cast<fn_setup>(dlsym(H_, "_sys_SetupMM21API"));
+    getpno_ = reinterpret_cast<fn_getpno>(dlsym(H_, "_sys_GetPno"));
+    setinfo_ = reinterpret_cast<fn_setinfo>(dlsym(H_, "_sys_SetThreadInfo"));
+    delivery_ = reinterpret_cast<fn_delivery>(
+        dlsym(H_, "_Z24Sw_Manager_DeliveryEntrytjhhttt"));
+    rcv_ = reinterpret_cast<fn_rcv>(dlsym(H_, "_sys_RcvMsg"));
+    regnode_ = reinterpret_cast<fn_regnode>(
+        dlsym(H_, "ArtMsg_RegisterNode_mm21"));
+
+    if (!setup_ || !getpno_ || !setinfo_ || !delivery_ || !rcv_) {
+      logf("keys: missing libacua symbols");
+      return;
+    }
+
+    int r = setup_();
+    logf("keys: SetupMM21API -> %d", r);
+    r = setinfo_(kPno, (unsigned)getpid(), (unsigned)pthread_self(), 0);
+    logf("keys: SetThreadInfo -> %d", r);
+    unsigned short pno = getpno_();
+    logf("keys: GetPno -> 0x%04x (requested 0x%04x)", pno, kPno);
+    if (pno != kPno) {
+      logf("keys: _sys_GetPno did not accept 0x%04x; stopping", kPno);
+      return;
+    }
+    pno_ = pno;
+
+    if (regnode_) {
+      r = regnode_(pno_, (int)getpid(), (int)pthread_self());
+      logf("keys: ArtMsg_RegisterNode_mm21 -> %d", r);
+    } else {
+      logf("keys: ArtMsg_RegisterNode_mm21 unavailable");
+    }
+    ready_ = true;
+  }
+
+  bool registerKey() {
+    int pid = acuaFindVehiclePid();
+    if (pid <= 0) {
+      logf("keys: cannot locate vehicle.exe");
+      return false;
+    }
+
+    if (acuaKeyEntryPresent(pid, pno_)) {
+      logf("keys: 0x%04x already on group 0x%08x; reusing", pno_,
+           kAcuaCmdKey);
+      return true;
+    }
+
+    int r = -1;
+    if (!guarded("register", [&]() {
+          r = delivery_(pno_, kAcuaCmdKey, 1, 1, 0, 0, 0);
+        })) {
+      return false;
+    }
+    logf("keys: register 0x%04x -> %d", pno_, r);
+    if (r == 0) {
+      return true;
+    }
+    if (r == -5) {
+      logf("keys: listener table full (-5); not looping");
+    } else if ((unsigned)r == 0xfffffffc) {
+      logf("keys: bad arguments (-4)");
+    } else {
+      logf("keys: registration failed with 0x%08x", (unsigned)r);
+    }
+    return false;
+  }
+
+  void decode(const unsigned char *buf) {
+    unsigned short cmd = 0;
+    unsigned short len = 0;
+    memcpy(&cmd, buf + 0x08, sizeof(cmd));
+    memcpy(&len, buf + 0x0a, sizeof(len));
+    if (cmd != kMsgKey) {
+      if (bad_ < 5) {
+        logf("keys: unexpected ACUA cmd 0x%04x len 0x%04x", cmd, len);
+      }
+      ++bad_;
+      return;
+    }
+    if (len < 12) {
+      if (bad_ < 5) {
+        logf("keys: short 0x211 len 0x%04x", len);
+      }
+      ++bad_;
+      return;
+    }
+
+    const unsigned char *p = buf + 0x10;
+    unsigned long long mask = 0;
+    for (int j = 0; j < 8; ++j) {
+      mask |= static_cast<unsigned long long>(p[4 + j]) << (8 * j);
+    }
+    if (mask == 0) {
+      return;  /* release */
+    }
+    if (mask & (1ULL << kHomeBit)) {
+      logf("keys: HOME press");
+      if (onHomePress_) {
+        onHomePress_();
+      }
+    }
+  }
+
+  std::function<void()> onHomePress_;
+  std::mutex mu_;
+  pthread_t thread_ = 0;
+  bool started_ = false;
+  std::atomic<bool> quit_{false};
+  std::atomic<bool> done_{false};
+
+  void *H_ = nullptr;
+  unsigned base_ = 0;
+  fn_setup setup_ = nullptr;
+  fn_getpno getpno_ = nullptr;
+  fn_setinfo setinfo_ = nullptr;
+  fn_delivery delivery_ = nullptr;
+  fn_rcv rcv_ = nullptr;
+  fn_regnode regnode_ = nullptr;
+  unsigned short pno_ = 0;
+  bool ready_ = false;
+  int bad_ = 0;
 };
 
 /*
@@ -3755,6 +4101,16 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
     });
   }
 
+  /* Ask the still-connected phone to hand focus back to the stock UI. */
+  void requestNativeFocus() {
+    auto self = shared_from_this();
+    videoStrand_.post([self]() {
+      if (self->videoSink_) {
+        self->videoSink_->requestNativeFocus();
+      }
+    });
+  }
+
   /* Stop video, audio, timers and USB transfers on the asio thread. */
   void shutdownIo() {
     std::mutex m;
@@ -4509,6 +4865,72 @@ class Session : public aasdk::channel::control::IControlServiceChannelEventHandl
 };
 
 /*
+ * Routes HOME button presses to the active Android Auto session.
+ *
+ * Single press while projecting: request native focus (window hides,
+ * native touch returns, USB session stays alive).
+ * Double press within 500 ms: request projected focus (re-entry).
+ * Single press while already native: ignored here; the stock UI still
+ * receives the same HOME event independently.
+ */
+class HomeKeyController {
+ public:
+  void setSession(const std::shared_ptr<Session> &session) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    session_ = session;
+  }
+
+  void setProjecting(bool projecting) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    projecting_ = projecting;
+  }
+
+  void onHomePress() {
+    const auto window = std::chrono::milliseconds(500);
+    std::shared_ptr<Session> session;
+    bool doublePress = false;
+    bool projecting = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto now = std::chrono::steady_clock::now();
+      if (haveLastPress_ && now - lastPress_ <= window) {
+        doublePress = true;
+        haveLastPress_ = false;
+      } else {
+        haveLastPress_ = true;
+        lastPress_ = now;
+      }
+      session = session_.lock();
+      projecting = projecting_;
+    }
+
+    if (doublePress) {
+      if (session) {
+        logf("keys: HOME double press -> requesting projected focus");
+        session->requestProjectedFocus();
+      } else {
+        logf("keys: HOME double press with no active Android Auto session");
+      }
+      return;
+    }
+
+    if (projecting && session) {
+      logf("keys: HOME press -> requesting native focus");
+      session->requestNativeFocus();
+    } else {
+      logf("keys: HOME press ignored (native UI already active)");
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::weak_ptr<Session> session_;
+  bool projecting_ = false;
+  bool haveLastPress_ = false;
+  std::chrono::steady_clock::time_point lastPress_;
+};
+
+/*
  * `aa-app reset` drops a phone that is stuck in accessory mode.
  *
  * When a previous session is killed, the phone can stay enumerated as
@@ -4658,6 +5080,14 @@ int main(int argc, char **argv) {
   if (!touchService->start()) {
     logf("touch: failed to start ACUA service");
   }
+  /* Persistent physical-key listener (HOME toggles native vs projection). */
+  HomeKeyController keyController;
+  AcuaKeySource keyService([&keyController]() {
+    keyController.onHomePress();
+  });
+  if (!keyService.start()) {
+    logf("keys: failed to start ACUA key service");
+  }
   auto voiceIn = std::make_shared<SoundVoiceIn>();
 
   /* URB completions are delivered from libusb_handle_events(). */
@@ -4775,6 +5205,8 @@ int main(int argc, char **argv) {
         logf("session: phone disconnected (%s)",
              reason.empty() ? "unknown" : reason.c_str());
         clearActiveConnection(connection);
+        keyController.setSession(nullptr);
+        keyController.setProjecting(false);
         session->beginShutdown();
         logf("session: native UI and touch restored");
         session->shutdownIo();
@@ -4811,6 +5243,7 @@ int main(int argc, char **argv) {
                projectionReason.c_str());
           session->suspendProjectionUi();
         }
+        keyController.setProjecting(projected);
       }
       continue;
     }
@@ -4891,9 +5324,13 @@ int main(int argc, char **argv) {
     session = std::move(newSession);
     connection = std::move(newConnection);
     seenProjectionRevision = 0;
+    keyController.setSession(session);
+    keyController.setProjecting(false);
   }
 
   logf("shutting down");
+  keyController.setSession(nullptr);
+  keyController.setProjecting(false);
   if (session) {
     clearActiveConnection(connection);
     session->beginShutdown();
@@ -4935,6 +5372,7 @@ int main(int argc, char **argv) {
 
   voiceIn->shutdown();
   logf("shutdown: Sound VoiceIn stopped");
+  keyService.stop();
   touchService->stop();
 
   work.reset();
